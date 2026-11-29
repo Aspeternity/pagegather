@@ -1,0 +1,17 @@
+services:
+  app:
+    image: ${EBOOK_IMAGE:-ebook-workbench:local}
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${EBOOK_BIND:-127.0.0.1}:${EBOOK_PORT:-8787}:8787"
+    volumes:
+      - library:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+volumes:
+  library:
