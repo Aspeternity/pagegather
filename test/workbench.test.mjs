@@ -7,7 +7,7 @@ import { load } from 'cheerio';
 import { strFromU8, unzipSync } from 'fflate';
 import { createEpub } from '../src/epub.mjs';
 import { createImporter, openLibrary } from '../src/library.mjs';
-import { parseCatalog, parseChapter, parseSearch, reference } from '../src/sources/hetushu.mjs';
+import { createHetushu, parseCatalog, parseChapter, parseSearch, reference } from '../src/sources/hetushu.mjs';
 
 const ref = reference('https://www.hetushu.com/book/123/index.html');
 const catalogPage = `<title>样本书免费在线阅读_样本作者_和图书</title><dl id="dir">
@@ -21,6 +21,29 @@ test('search and catalog preserve the original source IDs and section order', ()
   assert.equal(results[0].key, ref.key);
   assert.deepEqual(catalog.chapters.map(({ part, position, title }) => [part, position, title]), [['第一卷',1,'开篇'],['第一卷',2,'次章'],['',3,'后记']]);
   assert.throws(() => reference('https://example.com/book/123/index.html'));
+});
+
+test('site search sends the same-origin referrer and distinguishes matches from empty results', async () => {
+  const seen = [];
+  const source = createHetushu({ requestGap: 0, fetcher: async (value, options) => {
+    const url = new URL(value);
+    assert.equal(url.pathname, '/search/');
+    if (new Headers(options.headers).get('referer') !== 'https://www.hetushu.com/') throw new TypeError('unexpected redirect');
+    const query = url.searchParams.get('keyword');
+    seen.push(query);
+    const row = '<dd><h4><a href="/book/123/index.html">样本书</a><span>/ 样本作者 /</span></h4></dd>';
+    const results = query === '样本书' || query === '样本作者' ? row : '<dt>找不到您所查询的资料</dt>';
+    return new Response(`<dl id="body" class="list">${results}</dl>`);
+  } });
+  assert.equal((await source.search('样本书'))[0].key, 'book/123');
+  assert.equal((await source.search('样本作者'))[0].author, '样本作者');
+  assert.deepEqual(await source.search('没有结果'), []);
+  assert.deepEqual(seen, ['样本书', '样本作者', '没有结果']);
+});
+
+test('site search reports transport failures with a readable message', async () => {
+  const source = createHetushu({ requestGap: 0, fetcher: async () => { throw new TypeError('fetch failed'); } });
+  await assert.rejects(() => source.search('样本书'), /暂时无法访问和图书的搜索服务/u);
 });
 
 test('chapter restores site reading order and removes hidden and executable content', () => {

@@ -146,7 +146,16 @@ export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
     async search(query) {
       const url = new URL('/search/', origin);
       url.searchParams.set('keyword', query);
-      return parseSearch(await (await read(url.href)).text());
+      let html;
+      try {
+        // Requests from the site's search form include the same-origin referrer.
+        const response = await read(url.href, { headers: { referer: `${origin}/` } });
+        html = await response.text();
+      } catch (error) {
+        if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error;
+        throw new Error('暂时无法访问和图书的搜索服务，请稍后重试。', { cause: error });
+      }
+      return parseSearch(html);
     },
     async catalog(ref) { return parseCatalog(await (await read(ref.url)).text(), ref); },
     async chapter(chapter) {
