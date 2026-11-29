@@ -1,3 +1,5 @@
+import { layoutClass, showEditor } from './editor.js';
+
 const main = document.querySelector('#main');
 const sourceNames = new Map();
 const search = { query: '', source: '', results: null };
@@ -7,7 +9,7 @@ let stopReading;
 
 const escape = (value) => String(value ?? '').replace(/[&<>"']/gu, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 const states = { queued: '等待下载', importing: '正在下载', attention: '有章节待补抓', ready: '已入库' };
-const label = (book) => sourceNames.get(book.source) ?? book.source;
+const label = (book) => book.source === 'local' ? '本地文件' : (sourceNames.get(book.source) ?? book.source);
 const bookLink = (book) => `#book/${book.id}`;
 const chapterLink = (book, chapter) => `#read/${book.id}/${chapter}`;
 const stateLabel = (book) => states[book.status] ?? book.status;
@@ -18,6 +20,13 @@ async function api(path, method = 'GET', body) {
   if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? '请求失败。');
+  return data;
+}
+
+async function upload(path, file, method = 'POST') {
+  const response = await fetch(`/api${path}`, { method, headers: { 'Content-Type':'application/octet-stream', 'X-File-Name':encodeURIComponent(file.name) }, body:file });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error ?? '导入失败。');
   return data;
 }
 
@@ -42,6 +51,7 @@ function showSearch() {
         <button class="primary" type="submit">搜索</button>
       </form>
       <details class="direct"><summary>通过目录链接导入</summary><form id="url-form" class="input-row"><label class="grow"><span>书籍目录链接</span><input name="url" type="url" placeholder="https://www.hetushu.com/book/872/index.html" required></label><button type="submit">加入书架</button></form><div id="url-status" aria-live="polite"></div></details>
+      <details class="direct" id="local-import"><summary>导入本地文件</summary><form id="file-form" class="input-row"><label class="grow"><span>TXT、EPUB 或 DOCX（最多 25 MB）</span><input name="document" type="file" accept=".txt,.epub,.docx" required></label><button type="submit">导入书架</button></form><div id="file-status" aria-live="polite"></div></details>
     </section><section id="results" class="results" aria-label="搜索结果" aria-live="polite"></section>`;
   const results = document.querySelector('#results');
   function render() {
@@ -79,6 +89,21 @@ function showSearch() {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
     add(values.get('url'), event.submitter, document.querySelector('#url-status'));
+  });
+  document.querySelector('#file-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const file = event.currentTarget.elements.document.files[0];
+    if (!file) return;
+    const button = event.submitter;
+    const status = document.querySelector('#file-status');
+    const requestEpoch = epoch;
+    button.disabled = true;
+    status.innerHTML = notice('正在整理文件…');
+    try {
+      const book = await upload('/books/upload', file);
+      if (requestEpoch === epoch) location.hash = bookLink(book);
+    } catch (error) { status.innerHTML = notice(error.message, 'warning'); }
+    finally { button.disabled = false; }
   });
 }
 
@@ -139,8 +164,29 @@ async function showBook(id, token) {
       <p class="muted">${escape(book.author || '作者未知')}</p><div class="progress-label"><span>${escape(stateLabel(book))}${book.failed ? ` · ${book.failed} 章失败` : ''}</span><span>${book.completed} / ${book.total} 章</span></div>
       <progress max="${book.total || 1}" value="${book.completed}" aria-label="导入进度"></progress>
       <div class="actions">${reading ? `<a class="button primary" href="${chapterLink(book, reading)}">${book.reading_chapter ? '继续阅读' : '开始阅读'}</a>` : ''}
-      ${book.status === 'ready' ? `<a class="button" href="/api/books/${id}/export.epub" download>导出 EPUB</a>` : ''}
-      ${book.status === 'attention' ? '<button id="retry">补抓失败章节</button>' : ''}<a class="text-link" href="${escape(book.url)}" target="_blank" rel="noopener">查看来源</a></div></div>`;
+      ${book.status === 'ready' ? `<a class="button" href="#edit/${id}">编辑书稿</a><form id="export-form" class="export-form"><select name="format" aria-label="导出格式"><option value="epub">EPUB</option><option value="txt">TXT</option><option value="azw3">AZW3</option></select><button type="submit">导出</button></form>` : ''}
+      ${book.status === 'attention' ? '<button id="retry">补抓失败章节</button>' : ''}${book.url ? `<a class="text-link" href="${escape(book.url)}" target="_blank" rel="noopener">查看来源</a>` : ''}</div><p id="export-status" role="status" class="minor"></p></div>`;
+    summary.querySelector('#export-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const format = event.currentTarget.elements.format.value;
+      const button = event.submitter;
+      const status = document.querySelector('#export-status');
+      button.disabled = true;
+      status.classList.remove('warning-text');
+      status.textContent = `正在生成 ${format.toUpperCase()}…`;
+      try {
+        const response = await fetch(`/api/books/${id}/export.${format}`);
+        if (!response.ok) throw new Error((await response.json()).error ?? '导出失败。');
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = `${book.title}.${format}`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+        status.textContent = `${format.toUpperCase()} 已生成。`;
+      } catch (error) { status.classList.add('warning-text'); status.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
     summary.querySelector('#retry')?.addEventListener('click', async (event) => {
       event.target.disabled = true;
       try { await api(`/books/${id}/retry`, 'POST', {}); await refresh(); }
@@ -166,11 +212,11 @@ async function showReader(id, chapterId, token) {
   const size = ['small','regular','large'].includes(savedSize) ? savedSize : 'regular';
   main.innerHTML = `<section class="reader"><div class="reader-toolbar"><a class="back" href="${bookLink(book)}">${escape(book.title)} · 目录</a><label><span>字号</span><select id="reader-font"><option value="small">小</option><option value="regular">标准</option><option value="large">大</option></select></label></div>
     <div class="reader-heading">${chapter.part ? `<p class="muted">${escape(chapter.part)}</p>` : ''}<h1>${escape(chapter.title)}</h1></div>
-    ${pager()}<article id="chapter-text" class="chapter-text ${size}">${chapter.content}</article>${pager()}</section>`;
+    ${pager()}<article id="chapter-text" class="chapter-text ${size} ${layoutClass(book)}">${chapter.content}</article>${pager()}</section>`;
   const font = document.querySelector('#reader-font');
   const text = document.querySelector('#chapter-text');
   font.value = size;
-  font.addEventListener('change', () => { text.className = `chapter-text ${font.value}`; localStorage.setItem('reader-font', font.value); });
+  font.addEventListener('change', () => { text.className = `chapter-text ${font.value} ${layoutClass(book)}`; localStorage.setItem('reader-font', font.value); });
   let offset = book.reading_chapter === chapter.id ? book.reading_position : 0;
   let timer;
   function pageHeight() { return Math.max(0, document.documentElement.scrollHeight - innerHeight); }
@@ -203,6 +249,7 @@ async function route() {
     if (view === 'library') await showLibrary(token);
     else if (view === 'book' && /^\d+$/u.test(id)) await showBook(id, token);
     else if (view === 'read' && /^\d+$/u.test(id) && /^\d+$/u.test(chapter)) await showReader(id, chapter, token);
+    else if (view === 'edit' && /^\d+$/u.test(id) && (chapter === undefined || /^\d+$/u.test(chapter))) await showEditor({ main, id, chapterId:chapter, api, upload, current:() => token === epoch });
     else showSearch();
   } catch (error) { if (token === epoch) handleError(error); }
 }

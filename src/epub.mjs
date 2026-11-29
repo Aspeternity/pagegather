@@ -2,11 +2,11 @@ import { load } from 'cheerio';
 import { zipSync, strToU8 } from 'fflate';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { assetName } from './library.mjs';
+import { assetName } from './assets.mjs';
+import { escapeMarkup as escape, layoutFor } from './manuscript.mjs';
 
 const xhtml = 'application/xhtml+xml';
 const xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
-const escape = (value) => String(value).replace(/[&<>"']/gu, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&apos;' })[c]);
 const page = (title, body) => `${xml}<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN" xml:lang="zh-CN"><head><title>${escape(title)}</title><link rel="stylesheet" type="text/css" href="book.css"/></head><body>${body}</body></html>`;
 const mime = { jpg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp' };
 
@@ -27,7 +27,8 @@ export async function createEpub(book, chapters, assets) {
     put(id, `${id}.xhtml`, xhtml, page(title, body), properties);
     spine.push(id);
   };
-  put('css', 'book.css', 'text/css', `body{line-height:1.7}h1{text-align:center;margin:1em 0 1.4em}p{text-indent:2em;margin:0 0 .65em}.chapter,.center,.divider{text-indent:0;text-align:center}.right{text-align:right}img{max-width:100%;height:auto}.cover{text-align:center}.cover img{width:85%}nav ol{list-style:none;padding-left:1em}nav li{margin:.35em 0}`);
+  const settings = layoutFor(book);
+  put('css', 'book.css', 'text/css', `body{line-height:${settings.line_height}}h1{text-align:center;margin:1em 0 1.4em}p,section[epub\\:type="chapter"]>div{text-indent:${settings.indent}em;margin:0 0 ${settings.paragraph_gap}em}.chapter,.center,.divider{text-indent:0;text-align:center}.right{text-align:right}img{max-width:100%;height:auto}.cover{text-align:center}.cover img{width:85%}nav ol{list-style:none;padding-left:1em}nav li{margin:.35em 0}`);
   if (book.cover) {
     images.add(book.cover);
     addPage('cover', book.title, `<div class="cover" epub:type="cover"><img src="images/${book.cover}" alt="${escape(book.title)}封面"/></div>`);
@@ -51,6 +52,7 @@ export async function createEpub(book, chapters, assets) {
       if (!file || !assetName.test(file)) throw new Error('章节包含无效的图片引用。');
       images.add(file);
       $(node).attr('src', `images/${file}`);
+      if ($(node).attr('alt') === undefined) $(node).attr('alt', '');
     });
     addPage(id, chapter.title, `<section epub:type="chapter"><h1>${escape(chapter.title)}</h1>${$.xml()}</section>`);
   }
@@ -74,6 +76,6 @@ export async function createEpub(book, chapters, assets) {
   const uid = `urn:uuid:${book.uuid}`;
   put('ncx','toc.ncx','application/x-dtbncx+xml',`${xml}<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="${uid}"/><meta name="dtb:depth" content="${top.some((entry) => entry.children) ? 2 : 1}"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>${escape(book.title)}</text></docTitle><navMap>${points(top)}</navMap></ncx>`);
   const modified = new Date().toISOString().replace(/\.\d+Z$/u, 'Z');
-  contents['OEBPS/package.opf'] = strToU8(`${xml}<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">${uid}</dc:identifier><dc:title>${escape(book.title)}</dc:title><dc:creator>${escape(book.author || '佚名')}</dc:creator><dc:language>zh-CN</dc:language><dc:source>${escape(book.url)}</dc:source><meta property="dcterms:modified">${modified}</meta>${book.cover ? '<meta name="cover" content="cover-image"/>' : ''}</metadata><manifest>${manifest.join('')}</manifest><spine toc="ncx">${spine.map((id) => `<itemref idref="${id}"/>`).join('')}</spine></package>`);
+  contents['OEBPS/package.opf'] = strToU8(`${xml}<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">${uid}</dc:identifier><dc:title>${escape(book.title)}</dc:title><dc:creator>${escape(book.author || '佚名')}</dc:creator><dc:language>zh-CN</dc:language>${book.url ? `<dc:source>${escape(book.url)}</dc:source>` : ''}<meta property="dcterms:modified">${modified}</meta>${book.cover ? '<meta name="cover" content="cover-image"/>' : ''}</metadata><manifest>${manifest.join('')}</manifest><spine toc="ncx">${spine.map((id) => `<itemref idref="${id}"/>`).join('')}</spine></package>`);
   return zipSync(contents, { level: 6 });
 }

@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { load } from 'cheerio';
-import { strFromU8, unzipSync } from 'fflate';
+import { strFromU8, unzipSync, zipSync } from 'fflate';
 import { createEpub } from '../src/epub.mjs';
+import { readDocument } from '../src/documents.mjs';
+import { createText, validateProse } from '../src/manuscript.mjs';
 import { createImporter, openLibrary } from '../src/library.mjs';
 import { createHetushu, parseCatalog, parseChapter, parseSearch, reference } from '../src/sources/hetushu.mjs';
 
@@ -95,6 +97,65 @@ test('SQLite restart resumes pending chapters, retries failures, deduplicates an
     assert.match(nav, /part-1\.xhtml.*chapter-1\.xhtml.*chapter-2\.xhtml.*chapter-3\.xhtml/u);
     const chapter = load(strFromU8(archive['OEBPS/chapter-1.xhtml']), { xmlMode:true });
     assert.equal(chapter('section > p').text(), '本地正文一');
+  } finally {
+    library.close();
+    await rm(directory, { recursive:true, force:true });
+  }
+});
+
+test('editing, history restoration and chapter placement advance the export revision', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pagegather-editor-'));
+  const library = openLibrary(directory);
+  try {
+    const info = library.add('hetushu', catalog);
+    const [first, second, third] = library.chapterRows(info.id);
+    for (const chapter of [first, second, third]) library.saveChapter(chapter.id, `<p>${chapter.title}原稿</p>`);
+    library.status(info.id, 'ready');
+    const options = { title:'新书名', author:'新作者', indent:0, line_height:1.9, paragraph_gap:1 };
+    const editedBook = library.editBook(info.id, info.revision, options);
+    assert.equal(editedBook.revision, 2);
+    const content = validateProse('<p>第一版 <strong>修改</strong><script>alert(1)</script><img src="https://example.com/a.png"></p>');
+    const revised = library.editChapter(info.id, first.id, 1, { title:'新章名', content });
+    assert.equal(revised.content, '<p>第一版 <strong>修改</strong></p>');
+    assert.equal(revised.version, 2);
+    assert.throws(() => library.editChapter(info.id, first.id, 1, { title:'冲突', content }), { status:409 });
+    assert.equal(library.revision(info.id, first.id, 1).title, '开篇');
+    const restored = library.restoreChapter(info.id, first.id, 2, 1);
+    assert.equal(restored.title, '开篇');
+    assert.equal(restored.version, 3);
+    assert.deepEqual(library.revisions(info.id, first.id).map((row) => row.version), [3, 2, 1]);
+    assert.throws(() => library.moveChapter(info.id, first.id, 4, 3), /同一卷/u);
+    assert.equal(library.moveChapter(info.id, first.id, 4, 2).revision, 5);
+    assert.deepEqual(library.chapterRows(info.id).map((row) => row.id), [second.id, first.id, third.id]);
+    const book = library.book(info.id);
+    const manuscript = library.manuscript(info.id);
+    const archive = unzipSync(await createEpub(book, manuscript, library.assets));
+    assert.match(strFromU8(archive['OEBPS/book.css']), /line-height:1.9.*text-indent:0em/u);
+    assert.match(createText(book, manuscript).toString('utf8'), /新书名\n新作者\n\n第一卷\n\n次章[\s\S]*开篇/u);
+  } finally {
+    library.close();
+    await rm(directory, { recursive:true, force:true });
+  }
+});
+
+test('local TXT imports are idempotent and can round-trip through EPUB', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pagegather-document-'));
+  const library = openLibrary(directory);
+  try {
+    const document = await readDocument(Buffer.from('欢迎阅读。\n\n第一章 启程\n第一段 & 第二段。\n\n第二章 到达\n最后一段。'), '本地样书.txt', library.assets);
+    assert.deepEqual(document.chapters.map((chapter) => chapter.title), ['本地样书', '第一章 启程', '第二章 到达']);
+    const book = library.addLocal(document);
+    assert.equal(library.addLocal(document).id, book.id);
+    assert.equal(book.source, 'local');
+    assert.equal(book.status, 'ready');
+    assert.equal(book.completed, 3);
+    const epub = await createEpub(book, library.manuscript(book.id), library.assets);
+    const restored = await readDocument(Buffer.from(epub), '重新导入.epub', library.assets);
+    assert.equal(restored.title, '本地样书');
+    assert.equal(restored.chapters[1].content, '<p>第一段 &amp; 第二段。</p>');
+    await assert.rejects(() => readDocument(Buffer.from(''), 'empty.txt', library.assets), /有内容/u);
+    const invalidArchive = Buffer.from(zipSync({ '../outside.txt': Buffer.from('not a publication') }));
+    await assert.rejects(() => readDocument(invalidArchive, 'invalid.docx', library.assets), /文件路径无效/u);
   } finally {
     library.close();
     await rm(directory, { recursive:true, force:true });

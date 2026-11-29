@@ -1,12 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
-import { rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-
-const imageTypes = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
-export const assetName = /^[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/u;
+import { downloadAsset } from './assets.mjs';
+import { ManuscriptError } from './manuscript.mjs';
 
 export function openLibrary(directory) {
   const assets = join(directory, 'assets');
@@ -42,11 +40,58 @@ export function openLibrary(directory) {
     try { const result = work(); db.exec('COMMIT'); return result; }
     catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  transaction(() => {
+    if (db.prepare('PRAGMA user_version').get().user_version === 0) db.exec(`
+      ALTER TABLE books ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE books ADD COLUMN indent INTEGER NOT NULL DEFAULT 2;
+      ALTER TABLE books ADD COLUMN line_height REAL NOT NULL DEFAULT 1.7;
+      ALTER TABLE books ADD COLUMN paragraph_gap REAL NOT NULL DEFAULT 0.65;
+      ALTER TABLE chapter_revisions ADD COLUMN title TEXT;
+      ALTER TABLE chapter_revisions ADD COLUMN created_at TEXT;
+      UPDATE chapter_revisions SET title=(SELECT title FROM chapters WHERE id=chapter_id);
+      PRAGMA user_version = 1;
+    `);
+  });
   const book = (id) => db.prepare('SELECT * FROM book_progress WHERE id = ?').get(id);
   const chapterRows = (id) => db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY position').all(id);
+  const savedChapter = (id, chapterId) => db.prepare(`SELECT c.*, r.content, r.version,
+    (SELECT id FROM chapters WHERE book_id=c.book_id AND position=c.position-1 AND status='ready') AS previous,
+    (SELECT id FROM chapters WHERE book_id=c.book_id AND position=c.position+1 AND status='ready') AS next
+    FROM chapters c JOIN chapter_revisions r ON r.chapter_id=c.id
+    WHERE c.book_id=? AND c.id=? AND c.status='ready' ORDER BY r.version DESC LIMIT 1`).get(id, chapterId);
+  const bump = (id) => db.prepare('UPDATE books SET revision=revision+1 WHERE id=?').run(id);
+  const revision = (id, chapterId, version) => db.prepare(`SELECT r.title,r.content,r.version,r.created_at FROM chapter_revisions r JOIN chapters c ON r.chapter_id=c.id
+    WHERE c.book_id=? AND c.id=? AND r.version=?`).get(id, chapterId, version);
+  function editable(id, version) {
+    const current = db.prepare('SELECT * FROM books WHERE id=?').get(id);
+    if (!current) throw new ManuscriptError('书籍不存在。', 404);
+    if (current.status !== 'ready') throw new ManuscriptError('整本书入库后即可编辑。', 409);
+    if (version !== undefined && version !== current.revision) throw new ManuscriptError('书稿已在其他页面更新，请刷新后重试。', 409);
+    return current;
+  }
+  function saveRevision(id, chapterId, version, replacement) {
+    editable(id);
+    const chapter = savedChapter(id, chapterId);
+    if (!chapter) throw new ManuscriptError('章节不存在。', 404);
+    if (version !== chapter.version) throw new ManuscriptError('本章已在其他页面更新，请刷新后重试。', 409);
+    if (chapter.title === replacement.title && chapter.content === replacement.content) return chapter;
+    db.prepare('INSERT INTO chapter_revisions (chapter_id,version,content,title,created_at) VALUES (?,?,?,?,?)')
+      .run(chapterId, version + 1, replacement.content, replacement.title, new Date().toISOString());
+    db.prepare('UPDATE chapters SET title=? WHERE id=?').run(replacement.title, chapterId);
+    bump(id);
+    return savedChapter(id, chapterId);
+  }
+  function insertChapters(id, rows, local) {
+    const insert = db.prepare('INSERT INTO chapters (book_id,source_key,part,part_index,position,title,url,status) VALUES (?,?,?,?,?,?,?,?)');
+    const initial = db.prepare('INSERT INTO chapter_revisions (chapter_id,version,content,title) VALUES (?,1,?,?)');
+    for (const chapter of rows) {
+      const result = insert.run(id, chapter.key, chapter.part, chapter.partIndex, chapter.position, chapter.title, chapter.url, local ? 'ready' : 'pending');
+      if (local) initial.run(result.lastInsertRowid, chapter.content, chapter.title);
+    }
+  }
 
   return {
-    assets, book, chapterRows,
+    assets, book, chapterRows, revision,
     close: () => db.close(),
     list: () => db.prepare('SELECT * FROM book_progress ORDER BY id DESC').all(),
     find: (source, key) => db.prepare('SELECT * FROM book_progress WHERE source = ? AND source_key = ?').get(source, key),
@@ -57,8 +102,66 @@ export function openLibrary(directory) {
         const result = db.prepare('INSERT INTO books (uuid,source,source_key,url,title,author,cover_url) VALUES (?,?,?,?,?,?,?)')
           .run(randomUUID(), source, catalog.key, catalog.url, catalog.title, catalog.author, catalog.cover ?? null);
         const id = Number(result.lastInsertRowid);
-        const insert = db.prepare('INSERT INTO chapters (book_id,source_key,part,part_index,position,title,url) VALUES (?,?,?,?,?,?,?)');
-        for (const chapter of catalog.chapters) insert.run(id, chapter.key, chapter.part, chapter.partIndex, chapter.position, chapter.title, chapter.url);
+        insertChapters(id, catalog.chapters, false);
+        return book(id);
+      });
+    },
+    addLocal(document) {
+      return transaction(() => {
+        const existing = db.prepare("SELECT id FROM books WHERE source='local' AND source_key=?").get(document.key);
+        if (existing) return book(existing.id);
+        const result = db.prepare("INSERT INTO books (uuid,source,source_key,url,title,author,cover,status) VALUES (?,'local',?,'',?,?,?,'ready')")
+          .run(randomUUID(), document.key, document.title, document.author, document.cover ?? null);
+        const id = Number(result.lastInsertRowid);
+        insertChapters(id, document.chapters, true);
+        return book(id);
+      });
+    },
+    editBook(id, version, changes) {
+      return transaction(() => {
+        editable(id, version);
+        db.prepare('UPDATE books SET title=?,author=?,indent=?,line_height=?,paragraph_gap=?,revision=revision+1 WHERE id=?')
+          .run(changes.title, changes.author, changes.indent, changes.line_height, changes.paragraph_gap, id);
+        return book(id);
+      });
+    },
+    replaceCover(id, version, cover) {
+      return transaction(() => {
+        editable(id, version);
+        db.prepare('UPDATE books SET cover=?,revision=revision+1 WHERE id=?').run(cover, id);
+        return book(id);
+      });
+    },
+    revisions(id, chapterId) {
+      return db.prepare(`SELECT r.version,r.title,r.created_at FROM chapter_revisions r JOIN chapters c ON r.chapter_id=c.id
+        WHERE c.book_id=? AND c.id=? ORDER BY r.version DESC`).all(id, chapterId);
+    },
+    editChapter(id, chapterId, version, replacement) {
+      return transaction(() => saveRevision(id, chapterId, version, replacement));
+    },
+    restoreChapter(id, chapterId, version, historicalVersion) {
+      return transaction(() => {
+        const previous = revision(id, chapterId, historicalVersion);
+        if (!previous) throw new ManuscriptError('这个历史版本不存在。', 404);
+        return saveRevision(id, chapterId, version, previous);
+      });
+    },
+    moveChapter(id, chapterId, version, position) {
+      return transaction(() => {
+        editable(id, version);
+        const chapter = savedChapter(id, chapterId);
+        if (!chapter) throw new ManuscriptError('章节不存在。', 404);
+        if (chapter.position === position) return book(id);
+        const rows = db.prepare('SELECT id,part_index,position FROM chapters WHERE book_id=? AND position BETWEEN ? AND ? ORDER BY position')
+          .all(id, Math.min(chapter.position, position), Math.max(chapter.position, position));
+        if (rows.length !== Math.abs(chapter.position - position) + 1 || rows.some((row) => row.part_index !== chapter.part_index)) {
+          throw new ManuscriptError('请选择同一卷内的章节位置。');
+        }
+        const update = db.prepare('UPDATE chapters SET position=? WHERE id=?');
+        for (const row of rows) update.run(-row.position, row.id);
+        const shift = position > chapter.position ? -1 : 1;
+        for (const row of rows) update.run(row.id === chapterId ? position : row.position + shift, row.id);
+        bump(id);
         return book(id);
       });
     },
@@ -69,7 +172,7 @@ export function openLibrary(directory) {
     setCover: (id, cover) => db.prepare('UPDATE books SET cover=? WHERE id=?').run(cover, id),
     saveChapter(id, content) {
       transaction(() => {
-        db.prepare('INSERT OR IGNORE INTO chapter_revisions (chapter_id,version,content) VALUES (?,1,?)').run(id, content);
+        db.prepare('INSERT OR IGNORE INTO chapter_revisions (chapter_id,version,content,title) SELECT id,1,?,title FROM chapters WHERE id=?').run(content, id);
         db.prepare("UPDATE chapters SET status='ready', error=NULL WHERE id=?").run(id);
       });
     },
@@ -81,12 +184,7 @@ export function openLibrary(directory) {
         return book(id);
       });
     },
-    chapter(id, chapterId) {
-      return db.prepare(`SELECT c.*, (SELECT content FROM chapter_revisions WHERE chapter_id=c.id ORDER BY version DESC LIMIT 1) AS content,
-        (SELECT id FROM chapters WHERE book_id=c.book_id AND position=c.position-1 AND status='ready') AS previous,
-        (SELECT id FROM chapters WHERE book_id=c.book_id AND position=c.position+1 AND status='ready') AS next
-        FROM chapters c WHERE c.book_id=? AND c.id=? AND c.status='ready'`).get(id, chapterId);
-    },
+    chapter: savedChapter,
     readPosition(id, chapterId, position) {
       db.prepare(`UPDATE books SET reading_chapter=?,reading_position=? WHERE id=?
         AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, id, chapterId, id);
@@ -98,33 +196,14 @@ export function openLibrary(directory) {
   };
 }
 
-async function saveImage(library, source, url) {
-  const response = await source.image(url);
-  const extension = imageTypes[response.headers.get('content-type')?.split(';')[0]];
-  if (!extension || !response.body) { await response.body?.cancel(); throw new Error('图片格式不受支持。'); }
-  const parts = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.byteLength;
-    if (size > 10 * 1024 * 1024) throw new Error('图片超过 10 MB。');
-    parts.push(chunk);
-  }
-  if (!size) throw new Error('图片为空。');
-  const bytes = Buffer.concat(parts);
-  const filename = `${createHash('sha256').update(bytes).digest('hex')}.${extension}`;
-  const temporary = join(library.assets, `${filename}.${randomUUID()}.tmp`);
-  await writeFile(temporary, bytes, { flag: 'wx' });
-  await rename(temporary, join(library.assets, filename));
-  return filename;
-}
-
 export function createImporter(library, sources, { workers = 4, retryDelay = 1500 } = {}) {
   let active;
+  const saveImage = async (source, url) => downloadAsset(library.assets, await source.image(url));
   async function fill(book) {
     const source = sources.get(book.source);
     library.status(book.id, 'importing');
     if (book.cover_url && !book.cover) {
-      try { library.setCover(book.id, await saveImage(library, source, book.cover_url)); }
+      try { library.setCover(book.id, await saveImage(source, book.cover_url)); }
       catch (error) { console.warn(`Cover for ${book.id}: ${error.message}`); }
     }
     const chapters = library.pending(book.id);
@@ -137,7 +216,7 @@ export function createImporter(library, sources, { workers = 4, retryDelay = 150
             const result = await source.chapter({ ...chapter, key: chapter.source_key });
             let content = result.content;
             for (const [marker, url] of result.images ?? []) {
-              content = content.replaceAll(`src="${marker}"`, `src="/assets/${await saveImage(library, source, url)}"`);
+              content = content.replaceAll(`src="${marker}"`, `src="/assets/${await saveImage(source, url)}"`);
             }
             library.saveChapter(chapter.id, content);
             break;

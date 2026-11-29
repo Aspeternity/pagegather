@@ -5,8 +5,11 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createHetushu } from './sources/hetushu.mjs';
-import { assetName, createImporter, openLibrary } from './library.mjs';
+import { assetName, storeAsset } from './assets.mjs';
+import { createImporter, openLibrary } from './library.mjs';
 import { createEpub } from './epub.mjs';
+import { convertDocument, readDocument } from './documents.mjs';
+import { createText, layoutFor, ManuscriptError, validateProse } from './manuscript.mjs';
 
 const data = resolve(process.env.DATA_DIR ?? 'data');
 const exportsDir = join(data, 'exports');
@@ -30,10 +33,13 @@ app.use((req, res, next) => {
   if (origin && ['POST', 'PUT'].includes(req.method) && ![`http://${host}`, `https://${host}`].includes(origin)) return res.status(403).json({ error: '请求来源不匹配。' });
   next();
 });
-app.use(express.json({ limit: '16kb' }));
+app.use(express.json({ limit: '4mb' }));
 
 const fail = (res, status, error) => res.status(status).json({ error });
 const integer = (value) => /^\d+$/u.test(String(value)) && Number.isSafeInteger(Number(value)) ? Number(value) : -1;
+const name = (value, max) => typeof value === 'string' && value.trim().length <= max ? value.trim() : null;
+const upload = (limit) => express.raw({ type: 'application/octet-stream', limit });
+const pendingExports = new Map();
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
 app.get('/api/sources', (_req, res) => res.json([...sources.values()].map(({ id, name }) => ({ id, name }))));
 app.get('/api/search', async (req, res) => {
@@ -50,6 +56,14 @@ app.get('/api/search', async (req, res) => {
   res.json(results);
 });
 app.get('/api/books', (_req, res) => res.json(library.list()));
+app.post('/api/books/upload', upload('25mb'), async (req, res) => {
+  let file;
+  try { file = decodeURIComponent(req.get('X-File-Name') ?? ''); }
+  catch { return fail(res, 400, '文件名无效。'); }
+  if (!file || file.length > 260) return fail(res, 400, '文件名无效。');
+  const document = await readDocument(req.body, file, library.assets);
+  res.status(201).json(library.addLocal(document));
+});
 app.post('/api/books', async (req, res) => {
   const url = req.body?.url;
   if (typeof url !== 'string' || url.length > 2048) return fail(res, 400, '请输入书籍链接。');
@@ -73,6 +87,27 @@ app.get('/api/books/:book', (req, res) => {
   if (!book) return fail(res, 404, '书籍不存在。');
   res.json({ ...book, chapters: library.chapterRows(book.id) });
 });
+app.put('/api/books/:book', (req, res) => {
+  const body = req.body ?? {};
+  const title = name(body.title, 160);
+  const author = name(body.author, 160);
+  const version = integer(body.version);
+  if (!title || author === null || version < 1) return fail(res, 400, '请输入有效的书名和作者。');
+  const layout = layoutFor(body);
+  res.json(library.editBook(integer(req.params.book), version, { title, author, ...layout }));
+});
+app.put('/api/books/:book/cover', upload('10mb'), async (req, res) => {
+  const id = integer(req.params.book);
+  const version = integer(req.query.version);
+  const book = library.book(id);
+  if (!book) return fail(res, 404, '书籍不存在。');
+  if (book.status !== 'ready' || book.revision !== version) return fail(res, 409, '书稿状态已经更新，请刷新后重试。');
+  if (!Buffer.isBuffer(req.body)) return fail(res, 400, '请选择一张封面图片。');
+  let cover;
+  try { cover = await storeAsset(library.assets, req.body); }
+  catch (error) { return fail(res, 400, error.message); }
+  res.json(library.replaceCover(id, version, cover));
+});
 app.post('/api/books/:book/retry', (req, res) => {
   const book = library.book(integer(req.params.book));
   if (!book) return fail(res, 404, '书籍不存在。');
@@ -84,25 +119,59 @@ app.get('/api/books/:book/chapters/:chapter', (req, res) => {
   if (!chapter) return fail(res, 404, '该章节尚未入库。');
   res.json(chapter);
 });
+app.put('/api/books/:book/chapters/:chapter', (req, res) => {
+  const { title: value, content, version } = req.body ?? {};
+  const title = name(value, 160);
+  if (!title || integer(version) < 1) return fail(res, 400, '请输入有效的章名。');
+  res.json(library.editChapter(integer(req.params.book), integer(req.params.chapter), integer(version), { title, content: validateProse(content) }));
+});
+app.get('/api/books/:book/chapters/:chapter/revisions', (req, res) => {
+  res.json(library.revisions(integer(req.params.book), integer(req.params.chapter)));
+});
+app.get('/api/books/:book/chapters/:chapter/revisions/:version', (req, res) => {
+  const item = library.revision(integer(req.params.book), integer(req.params.chapter), integer(req.params.version));
+  if (!item) return fail(res, 404, '这个历史版本不存在。');
+  res.json(item);
+});
+app.post('/api/books/:book/chapters/:chapter/restore', (req, res) => {
+  const { version, restore } = req.body ?? {};
+  if (integer(version) < 1 || integer(restore) < 1) return fail(res, 400, '请选择要恢复的版本。');
+  res.json(library.restoreChapter(integer(req.params.book), integer(req.params.chapter), integer(version), integer(restore)));
+});
+app.put('/api/books/:book/chapters/:chapter/position', (req, res) => {
+  const { version, position } = req.body ?? {};
+  if (integer(version) < 1 || integer(position) < 1) return fail(res, 400, '请选择要移动到的章节位置。');
+  res.json(library.moveChapter(integer(req.params.book), integer(req.params.chapter), integer(version), integer(position)));
+});
 app.put('/api/books/:book/position', (req, res) => {
   const { chapter, position } = req.body ?? {};
   if (!Number.isFinite(position) || position < 0 || position > 1 || integer(chapter) <= 0) return fail(res, 400, '阅读位置无效。');
   library.readPosition(integer(req.params.book), integer(chapter), position);
   res.sendStatus(204);
 });
-app.get('/api/books/:book/export.epub', async (req, res) => {
+app.get('/api/books/:book/export.:format', async (req, res) => {
   const book = library.book(integer(req.params.book));
   if (!book) return fail(res, 404, '书籍不存在。');
   if (book.status !== 'ready') return fail(res, 409, '整本书入库后即可导出。');
-  const filename = join(exportsDir, `${book.uuid}-v1.epub`);
+  const { format } = req.params;
+  if (!['epub', 'txt', 'azw3'].includes(format)) return fail(res, 404, '暂不支持此导出格式。');
+  const filename = join(exportsDir, `${book.uuid}-v${book.revision}.${format}`);
   if (!existsSync(filename)) {
-    const epub = await createEpub(book, library.manuscript(book.id), library.assets);
-    const temporary = `${filename}.${randomUUID()}.tmp`;
-    await writeFile(temporary, epub);
-    await rename(temporary, filename);
+    if (!pendingExports.has(filename)) {
+      const chapters = library.manuscript(book.id);
+      const task = (async () => {
+        let bytes = format === 'txt' ? createText(book, chapters) : await createEpub(book, chapters, library.assets);
+        if (format === 'azw3') bytes = await convertDocument(bytes, 'epub', 'azw3');
+        const temporary = `${filename}.${randomUUID()}.tmp`;
+        await writeFile(temporary, bytes);
+        await rename(temporary, filename);
+      })().finally(() => pendingExports.delete(filename));
+      pendingExports.set(filename, task);
+    }
+    await pendingExports.get(filename);
   }
   const asciiSafe = book.title.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, '_');
-  res.download(filename, `${asciiSafe || 'book'}.epub`);
+  res.download(filename, `${asciiSafe || 'book'}.${format}`);
 });
 app.get('/assets/:filename', (req, res) => {
   const file = req.params.filename;
@@ -113,9 +182,10 @@ app.use('/api', (_req, res) => fail(res, 404, '接口不存在。'));
 app.use(express.static(fileURLToPath(new URL('../public', import.meta.url))));
 app.use((error, _req, res, next) => {
   if (res.headersSent) return next(error);
+  if (error instanceof ManuscriptError) return fail(res, error.status, error.message);
   const status = error.status === 404 || error.status === 400 || error.status === 413 ? error.status : 500;
   if (status === 500) console.error(error);
-  res.status(status).json({ error: status === 500 ? '服务器处理失败。' : '请求未完成。' });
+  res.status(status).json({ error: status === 500 ? '服务器处理失败。' : (status === 413 ? '文件或正文超过大小上限。' : '请求未完成。') });
 });
 
 const port = Number(process.env.PORT ?? 8787);
