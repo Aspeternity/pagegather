@@ -1,6 +1,6 @@
 services:
   app:
-    image: ${EBOOK_IMAGE:-ebook-workbench:local}
+    image: ${EBOOK_IMAGE:-pagegather:local}
     build: .
     init: true
     restart: unless-stopped
