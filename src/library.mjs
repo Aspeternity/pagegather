@@ -51,6 +51,10 @@ export function openLibrary(directory) {
       UPDATE chapter_revisions SET title=(SELECT title FROM chapters WHERE id=chapter_id);
       PRAGMA user_version = 1;
     `);
+    if (db.prepare('PRAGMA user_version').get().user_version === 1) db.exec(`
+      ALTER TABLE books ADD COLUMN last_read_at TEXT;
+      PRAGMA user_version = 2;
+    `);
   });
   const book = (id) => db.prepare('SELECT * FROM book_progress WHERE id = ?').get(id);
   const chapterRows = (id) => db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY position').all(id);
@@ -93,7 +97,9 @@ export function openLibrary(directory) {
   return {
     assets, book, chapterRows, revision,
     close: () => db.close(),
-    list: () => db.prepare('SELECT * FROM book_progress ORDER BY id DESC').all(),
+    list: () => db.prepare(`SELECT b.*, c.title AS bookmark_title, c.position AS bookmark_position
+      FROM book_progress b LEFT JOIN chapters c ON c.id=b.reading_chapter AND c.book_id=b.id
+      ORDER BY b.id DESC`).all(),
     find: (source, key) => db.prepare('SELECT * FROM book_progress WHERE source = ? AND source_key = ?').get(source, key),
     add(source, catalog) {
       return transaction(() => {
@@ -186,7 +192,7 @@ export function openLibrary(directory) {
     },
     chapter: savedChapter,
     readPosition(id, chapterId, position) {
-      db.prepare(`UPDATE books SET reading_chapter=?,reading_position=? WHERE id=?
+      db.prepare(`UPDATE books SET reading_chapter=?,reading_position=?,last_read_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?
         AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, id, chapterId, id);
     },
     manuscript(id) {

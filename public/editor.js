@@ -1,4 +1,4 @@
-const escape = (value) => String(value ?? '').replace(/[&<>"']/gu, (char) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[char]);
+import { escape, icon } from './ui.js';
 const labels = { indent: '首行缩进', line_height: '行距', paragraph_gap: '段间距' };
 const values = {
   indent: [[0, '无缩进'], [2, '两个字']],
@@ -55,6 +55,7 @@ export async function showEditor({ main, id, chapterId, api, upload, current }) 
   const cid = chapterId || book.chapters[0]?.id;
   if (!cid) throw new Error('书架中没有可编辑的章节。');
   const endpoint = `/books/${id}/chapters/${cid}`;
+  let section = 'chapter';
 
   async function draw(message = '') {
     const [chapter, revisions] = await Promise.all([api(endpoint), api(`${endpoint}/revisions`)]);
@@ -63,22 +64,37 @@ export async function showEditor({ main, id, chapterId, api, upload, current }) 
     const options = book.chapters.map((row) => `<option value="${row.id}"${row.id === chapter.id ? ' selected' : ''}>${row.position} · ${escape(row.title)}</option>`).join('');
     const layout = Object.entries(values).map(([key, choices]) => `<label><span>${labels[key]}</span><select name="${key}">${choices.map(([value, label]) => `<option value="${value}"${book[key] === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label>`).join('');
     const versions = revisions.map((row) => `<option value="${row.version}">版本 ${row.version} · ${escape(row.created_at ? new Date(row.created_at).toLocaleString('zh-CN') : '原始导入')}</option>`).join('');
-    main.innerHTML = `<a class="back" href="#book/${id}">返回书籍</a><section class="heading heading-row"><h1>编辑书稿</h1><a class="button" href="#read/${id}/${cid}">打开阅读页</a></section>
-      <section class="editor-panel"><h2>书籍与排版</h2><form id="book-settings" class="settings-grid">
+    document.title = `编辑《${book.title}》 · 拾页`;
+    main.innerHTML = `<a class="back" href="#book/${id}">${icon('back')}${escape(book.title)}</a><header class="page-head"><h1>编辑书稿</h1><a class="button" href="#read/${id}/${cid}">${icon('book')}阅读本章</a></header>
+      <div class="editor-tabs" role="group" aria-label="编辑工具"><button data-section="chapter">章节编辑</button><button data-section="settings">书籍与排版</button><button data-section="history">版本历史</button></div>
+      <p id="editor-status" class="editor-status" role="status">${escape(message)}</p>
+      <section class="editor-panel" id="panel-settings" hidden><h2>书籍与排版</h2><form id="book-settings" class="settings-grid">
       <label><span>书名</span><input name="title" maxlength="160" required value="${escape(book.title)}"></label>
       <label><span>作者</span><input name="author" maxlength="160" value="${escape(book.author)}"></label>${layout}<button type="submit">保存书籍设置</button></form>
       <form id="cover-form" class="input-row editor-cover"><label class="grow"><span>更换封面</span><input type="file" name="cover" accept="image/jpeg,image/png,image/gif,image/webp" required></label><button type="submit">上传封面</button></form></section>
-      <section class="editor-panel"><div class="editor-chapter-bar"><label><span>编辑章节</span><select id="editing-chapter">${options}</select></label>
+      <section class="editor-panel" id="panel-chapter"><div class="editor-chapter-bar"><label><span>编辑章节</span><select id="editing-chapter">${options}</select></label>
       <form id="chapter-order" class="input-row"><label><span>${chapter.part ? '卷内位置' : '目录位置'}</span><select name="position">${choices.map((row) => `<option value="${row.position}"${row.id === chapter.id ? ' selected' : ''}>${row.position} · ${escape(row.title)}</option>`).join('')}</select></label><button type="submit"${choices.length < 2 ? ' disabled' : ''}>移动章节</button></form></div>
       <div class="editor-columns"><form id="chapter-form" class="editor-form"><label><span>章名</span><input name="title" maxlength="160" required value="${escape(chapter.title)}"></label>
       <div class="edit-label"><span id="body-label">正文</span><span class="minor">版本 ${chapter.version}</span></div><div id="chapter-editor" class="editable chapter-text" role="textbox" aria-multiline="true" aria-labelledby="body-label" contenteditable="true" spellcheck="false"></div>
       <button type="submit" class="primary">保存章节</button></form>
       <section class="preview-panel" aria-label="排版预览"><h2>排版预览</h2><h3 id="preview-title"></h3><div class="chapter-text" id="chapter-preview"></div></section></div>
-      <p id="editor-status" class="editor-status" role="status">${escape(message)}</p></section>
-      <section class="editor-panel"><h2>章节历史</h2><div class="input-row revision-bar"><label class="grow"><span>历史版本</span><select id="revision-list">${versions}</select></label>
+      </section>
+      <section class="editor-panel" id="panel-history" hidden><h2>${escape(chapter.title)}</h2><div class="input-row revision-bar"><label class="grow"><span>历史版本</span><select id="revision-list">${versions}</select></label>
       <button id="preview-revision" type="button">查看版本</button><button id="restore-revision" type="button"${revisions.length < 2 ? ' disabled' : ''}>恢复为新版本</button></div>
       <div id="historical-preview" hidden></div><p id="revision-status" class="editor-status" role="status"></p></section>`;
 
+    const sectionButtons = [...main.querySelectorAll('[data-section]')];
+    function selectSection(name) {
+      section = name;
+      for (const button of sectionButtons) {
+        const key = button.dataset.section;
+        main.querySelector(`#panel-${key}`).hidden = key !== name;
+        button.setAttribute('aria-controls', `panel-${key}`);
+        button.setAttribute('aria-pressed', String(key === name));
+      }
+    }
+    sectionButtons.forEach((button) => button.onclick = () => selectSection(button.dataset.section));
+    selectSection(section);
     const bookSettings = document.querySelector('#book-settings');
     const chapterForm = document.querySelector('#chapter-form');
     const editor = document.querySelector('#chapter-editor');

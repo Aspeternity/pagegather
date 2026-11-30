@@ -70,6 +70,10 @@ test('SQLite restart resumes pending chapters, retries failures, deduplicates an
     library = openLibrary(directory);
     library.recover();
     assert.equal(library.book(saved.id).reading_position, 0.4);
+    const [bookmark] = library.list();
+    assert.equal(bookmark.bookmark_title, first.title);
+    assert.equal(bookmark.bookmark_position, 1);
+    assert.ok(Number.isFinite(Date.parse(bookmark.last_read_at)));
     assert.equal(library.chapter(saved.id, first.id).content, '<p>本地正文一</p>');
     assert.deepEqual(library.pending(saved.id).map((row) => row.id), [second.id, third.id]);
     const visits = [];
