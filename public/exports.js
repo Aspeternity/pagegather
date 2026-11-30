@@ -8,6 +8,12 @@ const formats = [
   ['azw3','AZW3','适合通过 USB 传至 Kindle 阅读'],
 ];
 
+const sampleTitle = '第二章　雨后的书店';
+const sampleParagraphs = [
+  '雨停了，巷口的书店还开着。她把伞靠在门边，沿着窄窄的过道，走到那排靠窗的旧书架前。',
+  '翻开书时，一张车票从页间滑落。她认出了票上的地名，那是小时候去过的海边小站。',
+];
+
 export async function showExports({main, current, later}, preferredId) {
   let books = await api('/books');
   if (!current()) return;
@@ -17,7 +23,12 @@ export async function showExports({main, current, later}, preferredId) {
     <div id="export-selection"></div></div><fieldset class="export-section"><legend>文件格式</legend>
     <div class="formats">${formats.map(([key,name,info], i) => `<label class="format"><input name="format" type="radio" value="${key}"${i === 0 ? ' checked' : ''}><span><strong>${name}</strong><small>${info}</small></span></label>`).join('')}</div></fieldset>
     <details id="layout-settings"><summary><strong>导出排版</strong><span id="layout-summary"></span></summary>
-      <div id="layout-fields"></div></details>
+      <div id="layout-fields"></div>
+      <figure class="export-sample">
+        <figcaption><strong>排版示例</strong><small id="sample-reader-note">“跟随阅读器”的效果因设备而异。</small></figcaption>
+        <div class="sample-page" id="sample-book"><h3>${sampleTitle}</h3>${sampleParagraphs.map((text) => `<p>${text}</p>`).join('')}</div>
+        <pre class="sample-page sample-text" id="sample-text" hidden></pre>
+      </figure></details>
     <div class="export-foot"><button type="submit" class="primary">${icon('down')}导出文件</button><p role="status" id="export-status"></p></div>
     </form></section>`;
   const form = main.querySelector('#export-form');
@@ -30,18 +41,34 @@ export async function showExports({main, current, later}, preferredId) {
   });
   const details = form.querySelector('#layout-settings');
   const fields = form.querySelector('#layout-fields');
+  const bookSample = details.querySelector('#sample-book');
+  const textSample = details.querySelector('#sample-text');
   let displayedFields;
   function showLayout() {
     displayedFields = exportFields(form.elements.format.value);
     fields.innerHTML = displayedFields.map(({name,label,choices}) =>
       `<label>${label}<select name="${name}">${choices.map(([key,caption]) => `<option value="${key}">${caption}</option>`).join('')}</select></label>`).join('');
-    summarizeLayout();
+    updateLayout();
   }
-  function summarizeLayout() {
-    form.querySelector('#layout-summary').textContent = exportFields(form.elements.format.value).map(({name,label}) => {
+  function updateLayout() {
+    const layout = {};
+    form.querySelector('#layout-summary').textContent = displayedFields.map(({name,label}) => {
       const select = form.elements[name];
+      layout[name] = select.value;
       return label + '：' + select.selectedOptions[0].textContent;
     }).join(' · ');
+    const plainText = form.elements.format.value === 'txt';
+    bookSample.hidden = plainText;
+    textSample.hidden = !plainText;
+    details.querySelector('#sample-reader-note').hidden = !Object.values(layout).includes('auto');
+    if (plainText) {
+      const separator = layout.paragraphs === 'blank' ? '\n\n' : '\n';
+      textSample.textContent = sampleTitle + '\n\n' + sampleParagraphs.join(separator);
+    } else {
+      bookSample.style.setProperty('--sample-indent', layout.indent === 'auto' ? '0' : layout.indent);
+      bookSample.style.setProperty('--sample-heading', layout.heading === 'auto' ? 'start' : layout.heading);
+      bookSample.style.setProperty('--sample-gap', layout.gap === 'auto' ? '.65em' : layout.gap);
+    }
   }
   function selection() {
     const book = picker.selected();
@@ -56,7 +83,7 @@ export async function showExports({main, current, later}, preferredId) {
     if (event.target.name === 'format') {
       if (exportFields(form.elements.format.value) !== displayedFields) showLayout();
     }
-    else if (fields.contains(event.target)) summarizeLayout();
+    else if (fields.contains(event.target)) updateLayout();
     else return;
     status.textContent = '';
   };

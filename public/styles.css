@@ -42,6 +42,11 @@ input:not([type=radio]),select {
   padding: 0 .75rem; background-color: var(--panel); color: var(--ink); font-size: .9rem;
 }
 select { cursor: pointer; }
+:is(select,[role=combobox]):focus { border-color: #b8a4ab; outline: 1px solid transparent; }
+:is(select,[role=combobox]):focus-visible { border-color: transparent; outline: 1px solid #a28a93; outline-offset: 0; }
+@media (forced-colors: active) {
+  :is(select,[role=combobox]):focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
+}
 input::placeholder { color: #797067; }
 label { display: grid; min-width: 0; gap: .4rem; color: var(--muted); font-size: .87rem; }
 label input, label select { width: 100%; }
@@ -218,6 +223,15 @@ progress { display: block; margin-top: 4px; width: min(270px,100%); height: 6px;
 #layout-settings summary strong { margin-inline: 4px 10px; font-size: .95rem; }
 #layout-summary { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 #layout-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); gap: 12px; margin-bottom: 18px; }
+.export-sample { margin: 0 0 20px; padding: 14px clamp(14px,2.2vw,26px) 20px; background: #faf8f3; border: 1px solid var(--line); border-radius: 8px; }
+.export-sample figcaption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.export-sample figcaption strong { font-size: .84rem; color: var(--wine); }
+.export-sample figcaption small { font-size: .77rem; color: var(--muted); }
+.sample-page { max-width: 33em; margin: 16px auto 0; font: 1rem/1.7 var(--serif); overflow-wrap: anywhere; }
+.sample-page h3 { margin: 0 0 1em; font: 700 1.15em/1.4 var(--serif); text-align: var(--sample-heading); }
+.sample-page p { text-indent: var(--sample-indent); margin: 0 0 var(--sample-gap); }
+.sample-page p:last-child { margin-bottom: 0; }
+.sample-text { font-family: var(--sans); white-space: pre-wrap; }
 .chosen-book { display: flex; align-items: center; gap: 16px; padding: 18px; margin: 13px 0 22px; border-radius: 7px; background: var(--rail); }
 .chosen-book .cover { width: 53px; flex: none; }
 .chosen-book h2 { font-size: 1.25rem; }
