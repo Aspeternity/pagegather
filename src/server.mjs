@@ -156,6 +156,12 @@ app.put('/api/books/:book/chapters/:chapter/position', (req, res) => {
   if (integer(version) < 1 || integer(position) < 1) return fail(res, 400, '请选择要移动到的章节位置。');
   res.json(library.moveChapter(integer(req.params.book), integer(req.params.chapter), integer(version), integer(position)));
 });
+app.put('/api/books/:book/finished', (req,res) => {
+  const finished=req.body?.finished;
+  if (typeof finished!=='boolean') return fail(res,400,'请选择有效的已读状态。');
+  library.setFinished(integer(req.params.book),finished);
+  res.sendStatus(204);
+});
 app.put('/api/books/:book/position', (req, res) => {
   const { chapter, position, anchor = null } = req.body ?? {};
   if (!Number.isFinite(position) || position < 0 || position > 1 || integer(chapter) <= 0) return fail(res, 400, '阅读位置无效。');

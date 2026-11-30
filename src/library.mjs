@@ -64,6 +64,10 @@ export function openLibrary(directory) {
       );
       PRAGMA user_version = 3;
     `);
+    if (db.prepare('PRAGMA user_version').get().user_version === 3) db.exec(`
+      ALTER TABLE books ADD COLUMN finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1));
+      PRAGMA user_version = 4;
+    `);
   });
   const book = (id) => db.prepare('SELECT * FROM book_progress WHERE id = ?').get(id);
   const chapterRows = (id) => db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY position').all(id);
@@ -202,6 +206,10 @@ export function openLibrary(directory) {
     },
     chapter: savedChapter,
     search: createBookSearch(db),
+    setFinished(id, finished) {
+      const result = db.prepare('UPDATE books SET finished=? WHERE id=?').run(Number(finished),id);
+      if (!result.changes) throw new ManuscriptError('书籍不存在。',404);
+    },
     readPosition(id, chapterId, position, anchor = null) {
       db.prepare(`UPDATE books SET reading_chapter=?,reading_position=?,reading_anchor=?,last_read_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?
         AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, anchor && JSON.stringify(anchor), id, chapterId, id);

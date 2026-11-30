@@ -45,6 +45,42 @@ test('paragraph positions and manual bookmarks survive restart independently', a
   }
 });
 
+test('shelf completion survives reopening a book and preserves its actual reading history', async () => {
+  const directory=await mkdtemp(join(tmpdir(),'pagegather-shelf-'));
+  let library=openLibrary(directory);
+  try {
+    const book=library.add('test',catalog);
+    const [chapter]=library.chapterRows(book.id);
+    assert.equal(book.finished,0);
+    library.setFinished(book.id,true);
+    library.setFinished(book.id,true);
+    assert.equal(library.book(book.id).last_read_at,null);
+    library.setFinished(book.id,false);
+    assert.equal(library.book(book.id).reading_chapter,null);
+    library.saveChapter(chapter.id,'<p>读到这里</p>');
+    const spot={paragraph:0,fraction:.4,excerpt:'读到这里'};
+    library.readPosition(book.id,chapter.id,.4,spot);
+    const started=library.book(book.id);
+    library.setFinished(book.id,true);
+    library.close();
+    library=openLibrary(directory);
+    const [finished]=library.list();
+    assert.equal(finished.finished,1);
+    assert.equal(finished.last_read_at,started.last_read_at);
+    assert.equal(finished.reading_anchor,started.reading_anchor);
+    assert.equal(finished.revision,started.revision);
+    library.readPosition(book.id,chapter.id,.5,spot);
+    assert.equal(library.book(book.id).finished,1);
+    library.setFinished(book.id,false);
+    assert.equal(library.book(book.id).reading_position,.5);
+    assert.equal(library.book(book.id).reading_chapter,chapter.id);
+    assert.throws(()=>library.setFinished(book.id+1,true),/不存在/);
+  } finally {
+    library.close();
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('book search uses visible passages, current revisions and a stable continuation', async () => {
   const directory = await mkdtemp(join(tmpdir(),'pagegather-search-'));
   const library = openLibrary(directory);
