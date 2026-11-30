@@ -6,6 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { downloadAsset } from './assets.mjs';
 import { ManuscriptError } from './manuscript.mjs';
 import { createBookSearch } from './book-search.mjs';
+import { load } from 'cheerio';
+import { readingBlockSelector } from '../public/reading-passages.js';
 
 export function openLibrary(directory) {
   const assets = join(directory, 'assets');
@@ -215,8 +217,33 @@ export function openLibrary(directory) {
         AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, anchor && JSON.stringify(anchor), id, chapterId, id);
     },
     bookmarks(id) {
-      return db.prepare(`SELECT b.*,c.title FROM bookmarks b JOIN chapters c ON c.id=b.chapter_id
+      const rows=db.prepare(`SELECT b.*,c.title FROM bookmarks b JOIN chapters c ON c.id=b.chapter_id
         WHERE c.book_id=? ORDER BY c.position,b.paragraph`).all(id);
+      let chapterId, blocks;
+      for (const row of rows) {
+        if (row.excerpt.trim()) continue;
+        if (chapterId!==row.chapter_id) {
+          chapterId=row.chapter_id;
+          const $=load(savedChapter(id,chapterId)?.content || '',{},false);
+          const leaves=$(readingBlockSelector).filter((_,el)=>!$(el).find(readingBlockSelector).length);
+          blocks=(leaves.length ? leaves : $.root()).toArray().map(el=>({
+            text:$(el).text().trim().slice(0,100), image:$(el).find('img').length>0
+          }));
+        }
+        const block=blocks[row.paragraph];
+        if (!block) continue;
+        if (block.text) row.context_excerpt=block.text;
+        else if (block.image) row.context_label='插图';
+        else {
+          const next=blocks.find((b,i)=>i>row.paragraph && b.text);
+          const neighbour=next || blocks.findLast((b,i)=>i<row.paragraph && b.text);
+          if (neighbour) {
+            row.context_label=next ? '下文' : '上文';
+            row.context_excerpt=neighbour.text;
+          }
+        }
+      }
+      return rows;
     },
     addBookmark(id, chapter, paragraph, excerpt) {
       const row = db.prepare(`INSERT INTO bookmarks(chapter_id,paragraph,excerpt)

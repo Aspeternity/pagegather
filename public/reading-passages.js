@@ -1,6 +1,7 @@
 // Browser DOM and Cheerio expose the same nodeType / childNodes interface.
 // Keep adjacent inline text together but never join text from separate blocks.
-const blockNames = new Set('p div h2 h3 h4 h5 h6 li blockquote pre ul ol hr br'.split(' '));
+export const readingBlockSelector = 'p,div,li,pre,blockquote,h2,h3,h4,h5,h6';
+const blockNames = new Set([...readingBlockSelector.split(','),'ul','ol','hr','br']);
 
 export function readingPassages(root) {
   const passages = [];

@@ -45,6 +45,24 @@ test('paragraph positions and manual bookmarks survive restart independently', a
   }
 });
 
+test('legacy bookmarks get labelled context without moving their saved paragraph', async () => {
+  const directory=await mkdtemp(join(tmpdir(),'pagegather-bookmarks-'));
+  const library=openLibrary(directory);
+  try {
+    const book=library.add('test',catalog);
+    const [chapter]=library.chapterRows(book.id);
+    library.saveChapter(chapter.id,'<div><p><br></p><p>第一段</p></div><p><img alt=""></p><p>尾段</p><p><br></p>');
+    for (const paragraph of [0,2,4]) library.addBookmark(book.id,chapter.id,paragraph,'');
+    const rows=library.bookmarks(book.id);
+    assert.deepEqual(rows.map(row=>[row.paragraph,row.excerpt,row.context_label,row.context_excerpt]),[
+      [0,'','下文','第一段'],[2,'','插图',undefined],[4,'','上文','尾段']
+    ]);
+  } finally {
+    library.close();
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('shelf completion survives reopening a book and preserves its actual reading history', async () => {
   const directory=await mkdtemp(join(tmpdir(),'pagegather-shelf-'));
   let library=openLibrary(directory);

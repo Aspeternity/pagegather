@@ -1,6 +1,5 @@
 import {api, chapterLink, escape, icon} from './ui.js';
-
-const blockSelector = 'p,div,li,pre,blockquote,h2,h3,h4,h5,h6';
+import {readingBlockSelector as blockSelector} from './reading-passages.js';
 const excerpt = el => (el.textContent.trim() || el.querySelector('img')?.alt || '').slice(0,100);
 const clamp = n => Math.max(0,Math.min(1,n));
 
@@ -76,6 +75,7 @@ export function createReadingFlow({page,book,initial,mode,focusLine,current,onCh
     if (el) {
       const rect=el.getBoundingClientRect();
       scrollToPosition(scrollY+rect.top+(mark.fraction || 0)*rect.height-focusLine());
+      return el;
     } else if (!continuous) scrollTo(0,ratio*manualHeight());
     else if (ratio>0) {
       const rect=active.text.getBoundingClientRect();
@@ -192,7 +192,14 @@ export function createReadingFlow({page,book,initial,mode,focusLine,current,onCh
     progress(){return !continuous && manualHeight()===0 ? 1 : position();},
     bookmarkAt(node) {
       const entry=entries.find(item=>item.node.contains(node)) || active;
-      return {chapter:entry.chapter.id,...anchor(entry)};
+      const spot=anchor(entry);
+      const readable=block=>excerpt(block) || block.querySelector('img');
+      if (!readable(entry.blocks[spot.paragraph])) {
+        let index=entry.blocks.findIndex((block,i)=>i>spot.paragraph && readable(block));
+        if (index<0) index=entry.blocks.findLastIndex(readable);
+        if (index>=0) return {chapter:entry.chapter.id,paragraph:index,excerpt:excerpt(entry.blocks[index])};
+      }
+      return {chapter:entry.chapter.id,...spot};
     },
     stop(){version++;}
   };

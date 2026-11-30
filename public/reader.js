@@ -1,5 +1,6 @@
 import {api, bookLink, chapterLink, escape, icon, notice, searchField} from './ui.js';
 import {createReadingFlow} from './reader-flow.js';
+import {showBookmarks} from './reader-bookmarks.js';
 import {showBookSearch} from './reader-search.js';
 import {applyPreferences, readerPreferences, settingsPanel} from './reader-settings.js';
 
@@ -68,9 +69,15 @@ export async function showReader({main,current},id,chapterId) {
       document.title=active.title+' · '+book.title+' · 拾页';
     }
   });
+  function locateBookmark(mark) {
+    const block=flow.locate(mark);
+    if (block && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      block.animate([{backgroundColor:'var(--reading-soft)'},{backgroundColor:'transparent'}],{duration:1500});
+    }
+  }
   const target=bookmarkJump;
   bookmarkJump=null;
-  if (target?.chapter_id===chapter.id) flow.locate(target);
+  if (target?.chapter_id===chapter.id) locateBookmark(target);
   else if (state.reading_chapter===chapter.id) flow.locate(state.reading_anchor && JSON.parse(state.reading_anchor),state.reading_position);
 
   let timer, messageTimer, previousY=scrollY, lastPayload, writing=Promise.resolve();
@@ -117,14 +124,6 @@ export async function showReader({main,current},id,chapterId) {
   function onTap(event) {
     if (mobile.matches && !getSelection()?.toString() && !event.target.closest('a,button') && event.clientX>innerWidth*.15 && event.clientX<innerWidth*.85) bar.classList.toggle('tools-hidden');
   }
-  let marks=[], generation=0;
-  async function showMarks() {
-    const token=++generation;
-    const rows=await api(url+'/bookmarks');
-    if (!current() || token!==generation || !panel.open || panel.dataset.panel!=='bookmarks') return;
-    marks=rows;
-    content.innerHTML=`<button data-add class="primary">${icon('plus')}收藏当前段落</button><div class="reader-marks">${rows.map(row=>`<div><button data-jump="${row.id}"><strong>${escape(row.title)}</strong><span>${escape(row.excerpt || '本章插图')}</span></button><button class="remove-mark" aria-label="移除书签" data-remove="${row.id}">移除</button></div>`).join('') || '<p class="muted">还没有书签。读到想回看的段落时，可以在这里收藏。</p>'}</div>`;
-  }
   async function addMark(node) {
     const spot=flow.bookmarkAt(node);
     await api(url+'/bookmarks','POST',{chapter:spot.chapter,paragraph:spot.paragraph,excerpt:spot.excerpt});
@@ -147,27 +146,21 @@ export async function showReader({main,current},id,chapterId) {
       drawCatalog(content,book,flow.chapter);
     } else if (name==='search') showBookSearch(content,panel,page,book);
     else if (name==='settings') settingsPanel(content,prefs,adjust);
-    else {content.innerHTML=notice('正在读取书签…');await showMarks();}
+    else if (name==='bookmarks') await showBookmarks(content,book,flow.bookmarkAt(),mark=>{
+      panel.close();
+      if (mark.chapter_id===flow.chapter.id) {locateBookmark(mark);void save();}
+      else {bookmarkJump=mark;location.hash=chapterLink(book,mark.chapter_id);}
+    });
   }
   panel.querySelector('header button').onclick=()=>panel.close();
-  panel.addEventListener('click',async event=>{
+  panel.addEventListener('click',event=>{
     const el=event.target.closest('button,a');
     if (event.target===panel) {
       const r=panel.getBoundingClientRect();
       if (event.clientX<r.left || event.clientX>r.right || event.clientY<r.top || event.clientY>r.bottom) panel.close();
     }
     if (!el) return;
-    if (el.matches('a[aria-current]')) {event.preventDefault();panel.close();return;}
-    try {
-      if (el.hasAttribute('data-add')) {el.disabled=true;await addMark();await showMarks();}
-      if (el.dataset.remove) {el.disabled=true;await api(url+'/bookmarks/'+el.dataset.remove,'DELETE');await showMarks();}
-      if (el.dataset.jump) {
-        const mark=marks.find(row=>row.id===Number(el.dataset.jump));
-        panel.close();
-        if (mark.chapter_id===flow.chapter.id) {flow.locate(mark);void save();}
-        else {bookmarkJump=mark;location.hash=chapterLink(book,mark.chapter_id);}
-      }
-    } catch(error) {el.disabled=false;content.insertAdjacentHTML('beforeend',notice(error.message,'warning'));}
+    if (el.matches('a[aria-current]')) {event.preventDefault();panel.close();}
   });
   function readerClick(event) {
     if (event.target.closest('.passage-preview')) return;
