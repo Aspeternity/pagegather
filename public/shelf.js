@@ -63,7 +63,7 @@ function bindImport(main, saved) {
 
 function readingHero(book) {
   if (!book) return '';
-  return `<section class="reading-hero"><div class="hero-copy"><p class="hero-label">${icon('bookmark')}阅读书签</p>
+  return `<section class="reading-hero"><div class="hero-copy"><p class="hero-label">${icon('bookmark')}上次读到</p>
     <h2>${escape(book.title)}</h2><p class="hero-chapter">${escape(book.bookmark_title)}</p>
     <a class="button light-button" href="${chapterLink(book, book.reading_chapter)}">继续阅读${icon('arrow')}</a></div></section>`;
 }

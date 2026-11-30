@@ -1,5 +1,6 @@
+import { showReader } from './reader.js';
 import { api, author, bookLink, chapterLink, cover, empty, escape, icon, label, notice, pending, searchField, sourceNames, stateLabel, upload } from './ui.js';
-import { layoutClass, showEditor } from './editor.js';
+import { showEditor } from './editor.js';
 import { showLibrary } from './shelf.js';
 import { showExports } from './exports.js';
 
@@ -130,46 +131,6 @@ async function showBook({current, later}, id) {
   paint();
 }
 
-async function showReader({current}, id, chapterId) {
-  const [book, chapter] = await Promise.all([api(`/books/${id}`),api(`/books/${id}/chapters/${chapterId}`)]);
-  if (!current()) return;
-  document.title = `${chapter.title} · ${book.title} · 拾页`;
-  const savedSize = localStorage.getItem('reader-font');
-  const size = ['small','regular','large'].includes(savedSize) ? savedSize : 'regular';
-  main.innerHTML = `<div class="reader-bar"><a class="back" href="${bookLink(book)}">${icon('list')}<span>${escape(book.title)} · 目录</span></a><label>字号<select id="reader-font"><option value="small">小</option><option value="regular">标准</option><option value="large">大</option></select></label></div>
-    <section class="reader"><header class="reader-heading"><p>${chapter.part ? escape(chapter.part) + ' · ' : ''}第 ${chapter.position} / ${book.total} 章</p><h1>${escape(chapter.title)}</h1></header>
-    <article id="chapter-text" class="chapter-text ${size} ${layoutClass(book)}">${chapter.content}</article>
-    <nav class="pager" aria-label="章节翻页">${chapter.previous ? `<a class="button" href="${chapterLink(book,chapter.previous)}">${icon('back')}上一章</a>` : '<span></span>'}
-    ${chapter.next ? `<a class="button" href="${chapterLink(book,chapter.next)}">下一章${icon('arrow')}</a>` : `<a class="button" href="${bookLink(book)}">返回目录</a>`}</nav></section>`;
-  const font = main.querySelector('#reader-font');
-  font.value = size;
-  font.onchange = () => {
-    main.querySelector('#chapter-text').className = `chapter-text ${font.value} ${layoutClass(book)}`;
-    localStorage.setItem('reader-font', font.value);
-  };
-  let offset = book.reading_chapter === chapter.id ? book.reading_position : 0;
-  let timer;
-  const pageHeight = () => Math.max(0,document.documentElement.scrollHeight-innerHeight);
-  const save = () => api(`/books/${id}/position`, 'PUT', {chapter:chapter.id,position:offset}).catch(() => {});
-  function onScroll() {
-    offset = Math.min(1,Math.max(0,pageHeight() ? scrollY/pageHeight() : 0));
-    clearTimeout(timer); timer = setTimeout(save,500);
-  }
-  requestAnimationFrame(() => {
-    if (!current()) return;
-    scrollTo(0,offset*pageHeight());
-    addEventListener('scroll',onScroll,{passive:true});
-    addEventListener('pagehide',save);
-    void save();
-    stopReading = () => {
-      clearTimeout(timer);
-      removeEventListener('scroll',onScroll);
-      removeEventListener('pagehide',save);
-      return save();
-    };
-  });
-}
-
 const drawer = document.querySelector('#mobile-nav');
 document.querySelectorAll('[data-icon]').forEach((el) => el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)));
 drawer.append(document.querySelector('.brand').cloneNode(true),document.querySelector('.nav-links').cloneNode(true));
@@ -207,7 +168,10 @@ async function route() {
     if (view === 'search') showSearch(opts);
     else if (view === 'exports') await showExports(opts,id);
     else if (view === 'book' && /^\d+$/u.test(id)) await showBook(opts,id);
-    else if (view === 'read' && /^\d+$/u.test(id) && /^\d+$/u.test(chapter)) await showReader(opts,id,chapter);
+    else if (view === 'read' && /^\d+$/u.test(id) && /^\d+$/u.test(chapter)) {
+      const cleanup = await showReader(opts,id,chapter);
+      if (current()) stopReading = cleanup;
+    }
     else if (view === 'edit' && /^\d+$/u.test(id) && (chapter === undefined || /^\d+$/u.test(chapter))) await showEditor({main,id,chapterId:chapter,api,upload,current});
     else await showLibrary(opts);
   } catch (error) { if (current()) handleError(error); }

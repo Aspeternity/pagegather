@@ -31,7 +31,7 @@ app.use((req, res, next) => {
   res.set('Content-Security-Policy', "default-src 'self'; img-src 'self' https://www.hetushu.com; style-src 'self'; frame-ancestors 'none'; base-uri 'none'");
   const origin = req.get('Origin');
   const host = req.get('Host');
-  if (origin && ['POST', 'PUT'].includes(req.method) && ![`http://${host}`, `https://${host}`].includes(origin)) return res.status(403).json({ error: '请求来源不匹配。' });
+  if (origin && ['POST', 'PUT','DELETE'].includes(req.method) && ![`http://${host}`, `https://${host}`].includes(origin)) return res.status(403).json({ error: '请求来源不匹配。' });
   next();
 });
 app.use(express.json({ limit: '4mb' }));
@@ -118,7 +118,7 @@ app.post('/api/books/:book/retry', (req, res) => {
 app.get('/api/books/:book/chapters/:chapter', (req, res) => {
   const chapter = library.chapter(integer(req.params.book), integer(req.params.chapter));
   if (!chapter) return fail(res, 404, '该章节尚未入库。');
-  res.json(chapter);
+  res.json(req.query.reader === '1' ? {...chapter, reader:library.readerState(integer(req.params.book))} : chapter);
 });
 app.put('/api/books/:book/chapters/:chapter', (req, res) => {
   const { title: value, content, version } = req.body ?? {};
@@ -145,9 +145,20 @@ app.put('/api/books/:book/chapters/:chapter/position', (req, res) => {
   res.json(library.moveChapter(integer(req.params.book), integer(req.params.chapter), integer(version), integer(position)));
 });
 app.put('/api/books/:book/position', (req, res) => {
-  const { chapter, position } = req.body ?? {};
+  const { chapter, position, anchor = null } = req.body ?? {};
   if (!Number.isFinite(position) || position < 0 || position > 1 || integer(chapter) <= 0) return fail(res, 400, '阅读位置无效。');
-  library.readPosition(integer(req.params.book), integer(chapter), position);
+  if (anchor !== null && (!Number.isSafeInteger(anchor.paragraph) || anchor.paragraph < 0 || !Number.isFinite(anchor.fraction) || anchor.fraction < 0 || anchor.fraction > 1 || typeof anchor.excerpt !== 'string' || anchor.excerpt.length > 120)) return fail(res,400,'段落位置无效。');
+  library.readPosition(integer(req.params.book), integer(chapter), position, anchor && {paragraph:anchor.paragraph,fraction:anchor.fraction,excerpt:anchor.excerpt});
+  res.sendStatus(204);
+});
+app.get('/api/books/:book/bookmarks', (req,res) => res.json(library.bookmarks(integer(req.params.book))));
+app.post('/api/books/:book/bookmarks', (req,res) => {
+  const { chapter, paragraph, excerpt } = req.body ?? {};
+  if (integer(chapter)<1 || !Number.isSafeInteger(paragraph) || paragraph<0 || typeof excerpt !== 'string' || excerpt.length>120) return fail(res,400,'书签无效。');
+  res.json(library.addBookmark(integer(req.params.book),integer(chapter),paragraph,excerpt));
+});
+app.delete('/api/books/:book/bookmarks/:mark', (req,res) => {
+  library.removeBookmark(integer(req.params.book),integer(req.params.mark));
   res.sendStatus(204);
 });
 app.get('/api/books/:book/export.:format', async (req, res) => {

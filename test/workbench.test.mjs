@@ -17,6 +17,34 @@ const catalogPage = `<title>样本书免费在线阅读_样本作者_和图书</
   <dt><a href="3.html">后记</a></dt></dl>`;
 const catalog = parseCatalog(catalogPage, ref);
 
+test('paragraph positions and manual bookmarks survive restart independently', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pagegather-reading-'));
+  let library = openLibrary(directory);
+  try {
+    const book = library.add('test',catalog);
+    const [chapter] = library.chapterRows(book.id);
+    library.saveChapter(chapter.id,'<p>首段</p><p>回到这一段。</p>');
+    const spot = {paragraph:1,fraction:0.25,excerpt:'回到这一段。'};
+    library.readPosition(book.id,chapter.id,0.7,spot);
+    const mark = library.addBookmark(book.id,chapter.id,1,spot.excerpt);
+    assert.equal(library.addBookmark(book.id,chapter.id,1,spot.excerpt).id,mark.id);
+    library.close();
+    library = openLibrary(directory);
+    assert.deepEqual(JSON.parse(library.readerState(book.id).reading_anchor),spot);
+    assert.equal(library.bookmarks(book.id)[0].excerpt,spot.excerpt);
+    library.removeBookmark(book.id+1,mark.id);
+    assert.equal(library.bookmarks(book.id).length,1);
+    library.readPosition(book.id,chapter.id,0.4);
+    assert.equal(library.readerState(book.id).reading_anchor,null);
+    library.removeBookmark(book.id,mark.id);
+    assert.equal(library.bookmarks(book.id).length,0);
+    assert.equal(library.readerState(book.id).reading_position,0.4);
+  } finally {
+    library.close();
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('search and catalog preserve the original source IDs and section order', () => {
   const results = parseSearch('<dl class="list"><dd><h4><a href="/book/123/index.html">样本书</a><span>/ 样本作者 /</span></h4></dd></dl>');
   assert.equal(results[0].author, '样本作者');

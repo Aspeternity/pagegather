@@ -55,6 +55,14 @@ export function openLibrary(directory) {
       ALTER TABLE books ADD COLUMN last_read_at TEXT;
       PRAGMA user_version = 2;
     `);
+    if (db.prepare('PRAGMA user_version').get().user_version === 2) db.exec(`
+      ALTER TABLE books ADD COLUMN reading_anchor TEXT;
+      CREATE TABLE bookmarks (
+        id INTEGER PRIMARY KEY, chapter_id INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+        paragraph INTEGER NOT NULL, excerpt TEXT NOT NULL, UNIQUE(chapter_id, paragraph)
+      );
+      PRAGMA user_version = 3;
+    `);
   });
   const book = (id) => db.prepare('SELECT * FROM book_progress WHERE id = ?').get(id);
   const chapterRows = (id) => db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY position').all(id);
@@ -96,6 +104,7 @@ export function openLibrary(directory) {
 
   return {
     assets, book, chapterRows, revision,
+    readerState: (id) => db.prepare('SELECT revision,status,reading_chapter,reading_position,reading_anchor FROM books WHERE id=?').get(id),
     close: () => db.close(),
     list: () => db.prepare(`SELECT b.*, c.title AS bookmark_title, c.position AS bookmark_position
       FROM book_progress b LEFT JOIN chapters c ON c.id=b.reading_chapter AND c.book_id=b.id
@@ -191,9 +200,23 @@ export function openLibrary(directory) {
       });
     },
     chapter: savedChapter,
-    readPosition(id, chapterId, position) {
-      db.prepare(`UPDATE books SET reading_chapter=?,reading_position=?,last_read_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?
-        AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, id, chapterId, id);
+    readPosition(id, chapterId, position, anchor = null) {
+      db.prepare(`UPDATE books SET reading_chapter=?,reading_position=?,reading_anchor=?,last_read_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?
+        AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, anchor && JSON.stringify(anchor), id, chapterId, id);
+    },
+    bookmarks(id) {
+      return db.prepare(`SELECT b.*,c.title FROM bookmarks b JOIN chapters c ON c.id=b.chapter_id
+        WHERE c.book_id=? ORDER BY c.position,b.paragraph`).all(id);
+    },
+    addBookmark(id, chapter, paragraph, excerpt) {
+      const row = db.prepare(`INSERT INTO bookmarks(chapter_id,paragraph,excerpt)
+        SELECT id,?,? FROM chapters WHERE book_id=? AND id=? AND status='ready'
+        ON CONFLICT(chapter_id,paragraph) DO UPDATE SET excerpt=excluded.excerpt RETURNING id`).get(paragraph, excerpt, id, chapter);
+      if (!row) throw new ManuscriptError('章节尚未入库。',404);
+      return row;
+    },
+    removeBookmark(id, bookmark) {
+      db.prepare('DELETE FROM bookmarks WHERE id=? AND chapter_id IN (SELECT id FROM chapters WHERE book_id=?)').run(bookmark,id);
     },
     manuscript(id) {
       return db.prepare(`SELECT c.*, (SELECT content FROM chapter_revisions WHERE chapter_id=c.id ORDER BY version DESC LIMIT 1) AS content

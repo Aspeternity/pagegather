@@ -248,17 +248,6 @@ progress { display: block; margin-top: 4px; width: min(270px,100%); height: 6px;
 .export-foot { flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 20px; font-size: .9rem; color: var(--muted); }
 
 .is-reading .sidebar,.is-reading .mobile-bar { display: none; }
-.is-reading #main { margin: 0 auto; max-width: 930px; padding: 0 var(--gutter) 64px; }
-.reader-bar,.pager { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 16px 0; }
-.reader-bar { position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line); background: var(--paper); }
-.reader-bar .back { margin: 0; min-width: 0; }
-.reader-bar .back span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.reader-bar label { display: flex; align-items: center; flex: none; }
-.reader-bar select { width: auto; height: 34px; }
-.reader { max-width: 42rem; margin: auto; }
-.reader-heading { margin: clamp(37px,6vw,76px) 0 30px; }
-.reader-heading p { color: var(--wine); font-size: .85rem; margin-bottom: 10px; }
-.reader-heading h1 { font-size: clamp(1.55rem,3vw,2.25rem); }
 .chapter-text { font: 1rem/1.7 var(--serif); overflow-wrap: anywhere; }
 .chapter-text.regular { font-size: 1.19rem; }
 .chapter-text.large { font-size: 1.4rem; }
@@ -272,8 +261,6 @@ progress { display: block; margin-top: 4px; width: min(270px,100%); height: 6px;
 .chapter-text .right { text-align: right; }
 .chapter-text img { max-width: 100%; height: auto; display: block; margin: 1em auto; }
 .chapter-text pre { white-space: pre-wrap; }
-.pager { margin-top: 28px; border-top: 1px solid var(--line); }
-
 .editor-tabs { margin: 0 0 18px; border-bottom: 1px solid var(--line); }
 .editor-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); }
 .editor-tabs button[aria-pressed=true] { border-bottom-color: var(--wine); color: var(--wine); }
