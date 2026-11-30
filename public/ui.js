@@ -38,8 +38,8 @@ export function cover(book, remote = false) {
   return `<span class="cover" aria-hidden="true"><span>${escape(book.title)}</span>${image}</span>`;
 }
 
-export async function api(path, method = 'GET', body) {
-  const options = { method };
+export async function api(path, method = 'GET', body, signal) {
+  const options = { method, signal };
   if (body !== undefined) {
     options.headers = { 'Content-Type':'application/json' };
     options.body = JSON.stringify(body);

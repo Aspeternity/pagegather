@@ -1,10 +1,11 @@
 import {api, bookLink, chapterLink, escape, icon, notice, searchField} from './ui.js';
 import {createReadingFlow} from './reader-flow.js';
+import {showBookSearch} from './reader-search.js';
 import {applyPreferences, readerPreferences, settingsPanel} from './reader-settings.js';
 
 let catalogCache;
 let bookmarkJump;
-const panelNames = {catalog:'章节目录', bookmarks:'我的书签', settings:'阅读设置'};
+const panelNames = {catalog:'章节目录', search:'搜正文', bookmarks:'我的书签', settings:'阅读设置'};
 
 function drawCatalog(container,book,chapter) {
   container.innerHTML = `${searchField('reader-filter','搜索章名、卷名或序号')}<div class="reader-toc"></div>`;
@@ -44,7 +45,7 @@ export async function showReader({main,current},id,chapterId) {
   const prefs = readerPreferences(book);
   document.title = `${chapter.title} · ${book.title} · 拾页`;
   main.innerHTML = `<header class="reading-bar"><div class="reading-context"><a href="#library" aria-label="返回书架" title="返回书架">${icon('back')}</a><a href="${bookLink(book)}">${escape(book.title)}</a></div>
-    <nav aria-label="阅读工具"><button data-open="catalog">${icon('list')}目录</button><button data-open="bookmarks">${icon('bookmark')}书签</button><button data-open="settings"><b aria-hidden="true">Aa</b>阅读设置</button></nav>
+    <nav aria-label="阅读工具"><button data-open="catalog">${icon('list')}目录</button><button data-open="search">${icon('search')}搜正文</button><button data-open="bookmarks">${icon('bookmark')}书签</button><button data-open="settings"><b aria-hidden="true">Aa</b>阅读设置</button></nav>
     <progress class="chapter-progress" aria-label="本章进度" value="0" max="100"></progress></header>
     <section class="reading-page"><div class="reading-chapters"></div><nav class="chapter-pager" aria-label="章节翻页"></nav></section>
     <div class="reader-feedback" role="status"></div>
@@ -144,7 +145,8 @@ export async function showReader({main,current},id,chapterId) {
         book=latest;
       }
       drawCatalog(content,book,flow.chapter);
-    } else if (name==='settings') settingsPanel(content,prefs,adjust);
+    } else if (name==='search') showBookSearch(content,panel,page,book);
+    else if (name==='settings') settingsPanel(content,prefs,adjust);
     else {content.innerHTML=notice('正在读取书签…');await showMarks();}
   }
   panel.querySelector('header button').onclick=()=>panel.close();
@@ -168,6 +170,7 @@ export async function showReader({main,current},id,chapterId) {
     } catch(error) {el.disabled=false;content.insertAdjacentHTML('beforeend',notice(error.message,'warning'));}
   });
   function readerClick(event) {
+    if (event.target.closest('.passage-preview')) return;
     const opener=event.target.closest('[data-open]');
     if (opener) void openPanel(opener.dataset.open).catch(error=>{content.innerHTML=notice(error.message,'warning');});
     else if (event.target.closest('.save-mark')) void addMark(event.target).catch(error=>flash(error.message));

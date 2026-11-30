@@ -88,6 +88,18 @@ app.get('/api/books/:book', (req, res) => {
   if (!book) return fail(res, 404, '书籍不存在。');
   res.json({ ...book, chapters: library.chapterRows(book.id) });
 });
+app.get('/api/books/:book/search', async (req,res) => {
+  const id=integer(req.params.book);
+  const query=name(req.query.q,160);
+  if (!query) return fail(res,400,'请输入 1 至 160 个字符的人名或原文。');
+  const after=req.query.after;
+  if (after!==undefined && (typeof after!=='string' || !/^[1-9]\d{0,8}:\d{1,9}$/u.test(after))) return fail(res,400,'搜索页码无效。');
+  if (!library.book(id)) return fail(res,404,'书籍不存在。');
+  const controller=new AbortController();
+  res.once('close',()=>controller.abort());
+  const page=await library.search(id,query,after,controller.signal);
+  if (!res.destroyed) res.json(page);
+});
 app.put('/api/books/:book', (req, res) => {
   const body = req.body ?? {};
   const title = name(body.title, 160);

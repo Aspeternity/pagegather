@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { downloadAsset } from './assets.mjs';
 import { ManuscriptError } from './manuscript.mjs';
+import { createBookSearch } from './book-search.mjs';
 
 export function openLibrary(directory) {
   const assets = join(directory, 'assets');
@@ -200,6 +201,7 @@ export function openLibrary(directory) {
       });
     },
     chapter: savedChapter,
+    search: createBookSearch(db),
     readPosition(id, chapterId, position, anchor = null) {
       db.prepare(`UPDATE books SET reading_chapter=?,reading_position=?,reading_anchor=?,last_read_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?
         AND EXISTS (SELECT 1 FROM chapters WHERE id=? AND book_id=? AND status='ready')`).run(chapterId, position, anchor && JSON.stringify(anchor), id, chapterId, id);

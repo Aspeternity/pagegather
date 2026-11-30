@@ -45,6 +45,33 @@ test('paragraph positions and manual bookmarks survive restart independently', a
   }
 });
 
+test('book search uses visible passages, current revisions and a stable continuation', async () => {
+  const directory = await mkdtemp(join(tmpdir(),'pagegather-search-'));
+  const library = openLibrary(directory);
+  try {
+    const book = library.add('test',catalog);
+    const [first,second] = library.chapterRows(book.id);
+    library.saveChapter(first.id,'<div>前言<p>小<strong>林</strong> &amp; 同伴</p>后记</div>'+'<p>小林</p>'.repeat(29));
+    library.saveChapter(second.id,'<p>小林再见。</p>');
+    const page = await library.search(book.id,'小林');
+    assert.equal(page.results.length,30);
+    assert.equal(page.results[0].passage,1);
+    assert.equal(page.results[0].after,' & 同伴');
+    const last = await library.search(book.id,'小林',page.next);
+    assert.deepEqual(last.results.map(hit=>hit.chapter),[second.id]);
+    assert.equal(last.next,null);
+    assert.equal((await library.search(book.id,'strong')).results.length,0);
+    assert.equal((await library.search(book.id+1,'小林')).results.length,0);
+    library.status(book.id,'ready');
+    library.editChapter(book.id,second.id,1,{title:'修订',content:'<p>新名字</p>'});
+    assert.equal((await library.search(book.id,'小林',page.next)).results.length,0);
+    assert.equal((await library.search(book.id,'新名字')).results[0].title,'修订');
+  } finally {
+    library.close();
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('search and catalog preserve the original source IDs and section order', () => {
   const results = parseSearch('<dl class="list"><dd><h4><a href="/book/123/index.html">样本书</a><span>/ 样本作者 /</span></h4></dd></dl>');
   assert.equal(results[0].author, '样本作者');
