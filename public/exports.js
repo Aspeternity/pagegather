@@ -1,4 +1,4 @@
-import { api, author, bookLink, cover, empty, escape, icon, label, notice, pending, stateLabel } from './ui.js';
+import { api, icon, notice, pending } from './ui.js';
 import { bookPickerMarkup, bindBookPicker } from './book-picker.js';
 import { exportFields } from './export-layout.js';
 
@@ -19,8 +19,7 @@ export async function showExports({main, current, later}, preferredId) {
   if (!current()) return;
   main.innerHTML = `<header class="page-head"><h1>导出书籍</h1></header>
     <section class="export-panel panel"><form id="export-form" autocomplete="off">
-    <div class="export-section">${bookPickerMarkup}
-    <div id="export-selection"></div></div><fieldset class="export-section"><legend>文件格式</legend>
+    <div class="export-section">${bookPickerMarkup}</div><fieldset class="export-section"><legend>文件格式</legend>
     <div class="formats">${formats.map(([key,name,info], i) => `<label class="format"><input name="format" type="radio" value="${key}"${i === 0 ? ' checked' : ''}><span><strong>${name}</strong><small>${info}</small></span></label>`).join('')}</div></fieldset>
     <details id="layout-settings"><summary><strong>导出排版</strong><span id="layout-summary"></span></summary>
       <div id="layout-fields"></div>
@@ -32,12 +31,12 @@ export async function showExports({main, current, later}, preferredId) {
     <div class="export-foot"><button type="submit" class="primary">${icon('down')}导出文件</button><p role="status" id="export-status"></p></div>
     </form></section>`;
   const form = main.querySelector('#export-form');
-  const button = form.querySelector('[type=submit]');
+  const button = form.querySelector('button[type=submit]');
   const status = form.querySelector('#export-status');
   let busy = false;
   const picker = bindBookPicker(form.querySelector('.book-picker'), books, preferredId, () => {
     status.textContent = '';
-    selection();
+    updateExportButton();
   });
   const details = form.querySelector('#layout-settings');
   const fields = form.querySelector('#layout-fields');
@@ -70,14 +69,10 @@ export async function showExports({main, current, later}, preferredId) {
       bookSample.style.setProperty('--sample-gap', layout.gap === 'auto' ? '.65em' : layout.gap);
     }
   }
-  function selection() {
-    const book = picker.selected();
-    button.disabled = busy || book?.status !== 'ready';
-    main.querySelector('#export-selection').innerHTML = book ? `<div class="chosen-book">${cover(book)}<div><h2><a href="${bookLink(book)}">${escape(book.title)}</a></h2>
-      <p>${author(book)} · ${escape(label(book))}</p><small>${book.status === 'ready' ? `共 ${book.total} 章` : escape(stateLabel(book)) + ' · 完成入库后可导出'}</small></div></div>`
-      : books.length ? '<p class="picker-hint">请从搜索结果中选择要导出的书。</p>' : empty('library','书架还没有藏书','先在书架导入一本书，即可选择导出格式。');
+  function updateExportButton() {
+    button.disabled = busy || picker.selected()?.status !== 'ready';
   }
-  selection();
+  updateExportButton();
   showLayout();
   form.onchange = (event) => {
     if (event.target.name === 'format') {
@@ -92,7 +87,7 @@ export async function showExports({main, current, later}, preferredId) {
     if (!current()) return;
     books = updated;
     picker.update(books);
-    selection();
+    updateExportButton();
     if (books.some(pending)) later(refresh);
   }
   if (books.some(pending)) later(refresh);
@@ -124,7 +119,7 @@ export async function showExports({main, current, later}, preferredId) {
       busy = false;
       form.querySelectorAll('button, input, select').forEach((el) => el.disabled = false);
       picker.lock(false);
-      selection();
+      updateExportButton();
     }
   };
 }
