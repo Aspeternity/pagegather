@@ -25,6 +25,14 @@
 .chapter-progress::-moz-progress-bar { background:var(--reading-accent); }
 .chapter-progress::-webkit-progress-value { background:var(--reading-accent); }
 .reading-page { width:min(var(--reader-width,46rem),calc(100% - 44px)); margin:auto; }
+.reading-page .chapter-text { font:var(--reader-size)/var(--reader-lines) var(--reader-font); }
+.reading-chapter { display:flow-root; }
+.reading-page.continuous { overflow-anchor:none; }
+.continuous .reading-chapter + .reading-chapter { margin-top:2rem; border-top:1px solid var(--reading-rule); }
+.stream-previous a { display:inline-flex; align-items:center; gap:.45em; color:var(--reading-muted); font-size:.86rem; padding-top:1rem; }
+.continuous .chapter-pager { align-items:baseline; color:var(--reading-muted); font-size:.9rem; }
+.continuous .chapter-pager.book-end { min-height:calc(100dvh - 5rem); }
+.continuous .chapter-pager:has(span:only-child:empty) { border-color:transparent; }
 .chapter-heading { padding:32px 0 22px; margin-bottom:24px; border-bottom:1px solid var(--line); }
 .chapter-heading>div { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .chapter-heading small,.chapter-pager small { color:var(--reading-accent); font-size:.8rem; }
