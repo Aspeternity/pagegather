@@ -35,7 +35,7 @@ export function layoutFor(book) {
   };
 }
 
-export function createText(book, chapters) {
+export function createText(book, chapters, {paragraphs = 'single'} = {}) {
   const sections = [[book.title, book.author].filter(Boolean).join('\n')];
   let partIndex;
   for (const chapter of chapters) {
@@ -44,9 +44,12 @@ export function createText(book, chapters) {
     const $ = load(chapter.content, {}, false);
     $('rt,rp').remove();
     $('img').each((_, node) => $(node).replaceWith($('<span>').text($(node).attr('alt') || '')));
-    $('p,div,h2,h3,h4,h5,h6,li,blockquote,pre').after('\n');
+    // NUL cannot occur in sanitized prose. Keep block boundaries distinct from a line break.
+    $('p,div,h2,h3,h4,h5,h6,li,blockquote,pre').after($('<span>').text('\u0000'));
     $('br').replaceWith('\n');
-    const text = $.root().text().split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
+    const text = $.root().text().split('\u0000')
+      .map((block) => block.split('\n').map((line) => line.trim()).filter(Boolean).join('\n'))
+      .filter(Boolean).join(paragraphs === 'blank' ? '\n\n' : '\n');
     sections.push(`${chapter.title}\n\n${text}`.trimEnd());
   }
   return Buffer.from(`${sections.join('\n\n')}\n`, 'utf8');

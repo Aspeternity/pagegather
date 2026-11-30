@@ -3,14 +3,15 @@ import { zipSync, strToU8 } from 'fflate';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { assetName } from './assets.mjs';
-import { escapeMarkup as escape, layoutFor } from './manuscript.mjs';
+import { escapeMarkup as escape } from './manuscript.mjs';
+import { exportLayout } from '../public/export-layout.js';
 
 const xhtml = 'application/xhtml+xml';
 const xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
 const page = (title, body) => `${xml}<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN" xml:lang="zh-CN"><head><title>${escape(title)}</title><link rel="stylesheet" type="text/css" href="book.css"/></head><body>${body}</body></html>`;
 const mime = { jpg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp' };
 
-export async function createEpub(book, chapters, assets) {
+export async function createEpub(book, chapters, assets, options) {
   if (!chapters.length || chapters.length !== book.total || chapters.some((chapter, i) => chapter.position !== i + 1 || !chapter.content)) throw new Error('章节尚未入库完成。');
   const contents = {
     mimetype: [strToU8('application/epub+zip'), { level: 0 }],
@@ -27,8 +28,18 @@ export async function createEpub(book, chapters, assets) {
     put(id, `${id}.xhtml`, xhtml, page(title, body), properties);
     spine.push(id);
   };
-  const settings = layoutFor(book);
-  put('css', 'book.css', 'text/css', `body{line-height:${settings.line_height}}h1{text-align:center;margin:1em 0 1.4em}p,section[epub\\:type="chapter"]>div{text-indent:${settings.indent}em;margin:0 0 ${settings.paragraph_gap}em}.chapter,.center,.divider{text-indent:0;text-align:center}.right{text-align:right}img{max-width:100%;height:auto}.cover{text-align:center}.cover img{width:85%}nav ol{list-style:none;padding-left:1em}nav li{margin:.35em 0}`);
+  const {indent, heading, gap} = exportLayout('epub', options);
+  const paragraph = [
+    indent === 'auto' ? '' : `text-indent:${indent};`,
+    gap === 'auto' ? '' : `margin-top:0;margin-bottom:${gap};`,
+  ].join('');
+  put('css', 'book.css', 'text/css', [
+    'h1{margin:1em 0 1.4em}',
+    heading === 'auto' ? '' : `.chapter-title{text-align:${heading}}`,
+    paragraph ? `p,.chapter-body>div{${paragraph}}` : '',
+    '.chapter-body .chapter,.chapter-body .center,.chapter-body .divider{text-indent:0;text-align:center}.right{text-align:right}',
+    'img{max-width:100%;height:auto}.cover{text-align:center}.cover img{width:85%}nav ol{list-style:none;padding-left:1em}nav li{margin:.35em 0}',
+  ].join('\n'));
   if (book.cover) {
     images.add(book.cover);
     addPage('cover', book.title, `<div class="cover" epub:type="cover"><img src="images/${book.cover}" alt="${escape(book.title)}封面"/></div>`);
@@ -54,7 +65,7 @@ export async function createEpub(book, chapters, assets) {
       $(node).attr('src', `images/${file}`);
       if ($(node).attr('alt') === undefined) $(node).attr('alt', '');
     });
-    addPage(id, chapter.title, `<section epub:type="chapter"><h1>${escape(chapter.title)}</h1>${$.xml()}</section>`);
+    addPage(id, chapter.title, `<section epub:type="chapter" class="chapter-body"><h1 class="chapter-title">${escape(chapter.title)}</h1>${$.xml()}</section>`);
   }
   let imageId = 0;
   for (const filename of images) {

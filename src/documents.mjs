@@ -23,7 +23,9 @@ export function convertDocument(bytes, from, to) {
       const input = join(folder, `input.${from}`);
       const output = join(folder, `output.${to}`);
       await writeFile(input, bytes);
-      await spawn('ebook-convert', [input, output], {
+      const options = to === 'azw3' ? ['--disable-font-rescaling', '--minimum-line-height=0',
+        '--margin-left=-1', '--margin-right=-1', '--margin-top=-1', '--margin-bottom=-1'] : [];
+      await spawn('ebook-convert', [input, output, ...options], {
         timeout: 300000, maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, HOME: folder, CALIBRE_CONFIG_DIRECTORY: join(folder, 'config'), QT_QPA_PLATFORM: 'offscreen' },
       });

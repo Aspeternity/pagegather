@@ -8,6 +8,7 @@ import { createHetushu } from './sources/hetushu.mjs';
 import { assetName, storeAsset } from './assets.mjs';
 import { createImporter, openLibrary } from './library.mjs';
 import { createEpub } from './epub.mjs';
+import { exportLayout } from '../public/export-layout.js';
 import { convertDocument, readDocument } from './documents.mjs';
 import { createText, layoutFor, ManuscriptError, validateProse } from './manuscript.mjs';
 
@@ -155,12 +156,16 @@ app.get('/api/books/:book/export.:format', async (req, res) => {
   if (book.status !== 'ready') return fail(res, 409, '整本书入库后即可导出。');
   const { format } = req.params;
   if (!['epub', 'txt', 'azw3'].includes(format)) return fail(res, 404, '暂不支持此导出格式。');
-  const filename = join(exportsDir, `${book.uuid}-v${book.revision}.${format}`);
+  let layout;
+  try { layout = exportLayout(format, req.query); }
+  catch (error) { return fail(res, 400, error.message); }
+  const variant = Object.values(layout).join('-');
+  const filename = join(exportsDir, `${book.uuid}-v${book.revision}-layout2-${variant}.${format}`);
   if (!existsSync(filename)) {
     if (!pendingExports.has(filename)) {
       const chapters = library.manuscript(book.id);
       const task = (async () => {
-        let bytes = format === 'txt' ? createText(book, chapters) : await createEpub(book, chapters, library.assets);
+        let bytes = format === 'txt' ? createText(book, chapters, layout) : await createEpub(book, chapters, library.assets, layout);
         if (format === 'azw3') bytes = await convertDocument(bytes, 'epub', 'azw3');
         const temporary = `${filename}.${randomUUID()}.tmp`;
         await writeFile(temporary, bytes);

@@ -134,7 +134,9 @@ test('editing, history restoration and chapter placement advance the export revi
     const book = library.book(info.id);
     const manuscript = library.manuscript(info.id);
     const archive = unzipSync(await createEpub(book, manuscript, library.assets));
-    assert.match(strFromU8(archive['OEBPS/book.css']), /line-height:1.9.*text-indent:0em/u);
+    const css = strFromU8(archive['OEBPS/book.css']);
+    assert.doesNotMatch(css, /line-height/u);
+    assert.match(css, /text-indent:2em/u);
     assert.match(createText(book, manuscript).toString('utf8'), /新书名\n新作者\n\n第一卷\n\n次章[\s\S]*开篇/u);
   } finally {
     library.close();
@@ -164,4 +166,22 @@ test('local TXT imports are idempotent and can round-trip through EPUB', async (
     library.close();
     await rm(directory, { recursive:true, force:true });
   }
+});
+
+test('export layout applies only to the requested file and preserves soft breaks in TXT', async () => {
+  const book = { title:'排版样书', uuid:'layout-test', total:1, line_height:1.9, indent:0 };
+  const chapters = [{ title:'首章', position:1, content:'<p>甲<br>乙</p><p>丙</p>' }];
+  const cssFor = async (options) => strFromU8(unzipSync(await createEpub(book, chapters, '', options))['OEBPS/book.css']);
+  const custom = await cssFor({heading:'left', indent:'0', gap:'0.5em'});
+  assert.match(custom, /\.chapter-title\{text-align:left\}/u);
+  assert.match(custom, /text-indent:0;margin-top:0;margin-bottom:0\.5em/u);
+  const inherited = await cssFor({heading:'auto', indent:'auto', gap:'auto'});
+  assert.doesNotMatch(inherited, /\.chapter-title\{|p,\.chapter-body>div|line-height/u);
+  const fresh = await cssFor();
+  assert.match(fresh, /\.chapter-title\{text-align:center\}/u);
+  assert.match(fresh, /text-indent:2em/u);
+  assert.doesNotMatch(fresh, /line-height|margin-bottom/u);
+  await assert.rejects(() => cssFor({indent:'invalid'}), /排版选项无效/u);
+  assert.match(createText(book, chapters, {paragraphs:'blank'}).toString(), /甲\n乙\n\n丙/u);
+  assert.match(createText(book, chapters).toString(), /甲\n乙\n丙/u);
 });

@@ -196,7 +196,28 @@ progress { display: block; margin-top: 4px; width: min(270px,100%); height: 6px;
 
 .export-panel { max-width: 920px; padding: clamp(19px,2.7vw,38px); }
 .export-section { padding: 0; border: 0; min-width: 0; }
-.export-section select { width: min(420px,100%); margin-top: 12px; }
+.book-picker { width: min(470px,100%); position: relative; }
+.picker-field { margin-top: 10px; position: relative; display: flex; align-items: center; }
+.picker-field input { width: 100%; padding-inline: 38px 34px; }
+.picker-field .icon,.picker-chevron { position: absolute; color: var(--muted); pointer-events: none; }
+.picker-field .icon { left: 12px; width: 17px; }
+.picker-chevron { right: 16px; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+.picker-popup { position: absolute; z-index: 3; top: calc(100% + 4px); inset-inline: 0; padding: 4px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 6px 24px #33262e1c; }
+#book-options { margin: 0; padding: 0; list-style: none; max-height: min(270px, 32dvh); overflow-y: auto; overscroll-behavior: contain; }
+#book-options li { display: grid; padding: 7px 10px; gap: 1px; border-radius: 4px; cursor: pointer; overflow-wrap: anywhere; }
+#book-options li.highlighted,#book-options li:hover { background: var(--rail); }
+#book-options li[aria-selected=true] strong { color: var(--wine); }
+#book-options strong { font-size: .92rem; }
+#book-options small,.picker-empty,.picker-hint { font-size: .83rem; color: var(--muted); }
+.picker-empty,.picker-hint { padding: 12px; }
+.picker-hint { margin: 13px 0 22px; }
+#layout-settings { border-top: 1px solid var(--line); }
+#layout-settings summary { padding: 15px 0; cursor: pointer; }
+#layout-settings summary::marker { color: var(--wine); }
+#layout-settings summary strong { margin-inline: 4px 10px; font-size: .95rem; }
+#layout-summary { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+#layout-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); gap: 12px; margin-bottom: 18px; }
 .chosen-book { display: flex; align-items: center; gap: 16px; padding: 18px; margin: 13px 0 22px; border-radius: 7px; background: var(--rail); }
 .chosen-book .cover { width: 53px; flex: none; }
 .chosen-book h2 { font-size: 1.25rem; }
