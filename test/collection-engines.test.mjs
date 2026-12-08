@@ -12,7 +12,9 @@ import {
   EngineError,
   checkFlare,
   collectionEngines,
+  collectionPage,
   engineDefaults,
+  looksLikeChallengeHtml,
   normalizeSettings,
   parseRetryAfterSeconds,
   readResponseText,
@@ -418,6 +420,16 @@ test('diagnostics keep the origin, media type and recognized browser code while 
   assert.equal(parseRetryAfterSeconds('invalid'), null);
 });
 
+test('passive Cloudflare scripts and a generic access-denied title are not challenge pages', () => {
+  assert.equal(looksLikeChallengeHtml('<title>Library</title><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'), false);
+  assert.equal(looksLikeChallengeHtml('<title>Library</title><p>window._cf_chl_opt is mentioned here</p>'), false);
+  assert.equal(looksLikeChallengeHtml('<title>Access denied</title>'), false);
+  assert.equal(looksLikeChallengeHtml('<title>Library</title><!-- <title>Just a moment...</title> -->'), false);
+  assert.equal(looksLikeChallengeHtml('<script type="application/json">window._cf_chl_opt = {}</script>'), false);
+  assert.equal(looksLikeChallengeHtml('<title>Just a moment...</title>'), true);
+  assert.equal(looksLikeChallengeHtml('<script>window._cf_chl_opt = { cvId: "fixture" };</script>'), true);
+});
+
 test('native fallback and FlareSolverr prioritize valid business HTML and classify terminal results', async t => {
   const challenge = '<title>Just a moment...</title>';
   const valid = '<div id="content">Chapter about window._cf_chl_opt</div>';
@@ -470,6 +482,36 @@ test('native fallback and FlareSolverr prioritize valid business HTML and classi
   });
   assert.ok(logs.some(line => /code=access_challenge.*page_ms=7/u.test(line)));
   assert.doesNotMatch(logs.join('\n'), /flare-secret|service-secret|cookie-secret|path-secret/u);
+});
+
+test('a terminal business response only leases a fallback once a repeat on that engine returns valid content', async t => {
+  let nativeCalls = 0;
+  let flareCalls = 0;
+  const site = await serve(t, (_req, res) => { nativeCalls++; res.writeHead(403).end(); });
+  const flare = await serve(t, async (req, res) => {
+    const { url } = await readJson(req);
+    flareCalls++;
+    const solution = flareCalls === 1
+      ? { url: site + '/', status: 200, response: '<p>home</p>' }
+      : { url, status: 200, response: '<p>results</p>' };
+    res.end(JSON.stringify({ status: 'ok', solution }));
+  });
+  const config = { ...engineDefaults, flare, flareSession: false, flareReuseCookies: false, fallbacks: { fixture: 'flare' } };
+  const engines = collectionEngines(() => config, { logger: { warn() {}, debug() {} } });
+  t.after(() => engines.close());
+  const classifyPage = (_html, finalUrl) => finalUrl === site + '/'
+    ? { valid: false, terminal: true, type: 'home', reason: 'returned_to_home' }
+    : { valid: true, type: 'search_results' };
+  const first = await engines.fetcher('fixture')(site + '/search', { classifyPage });
+  const home = collectionPage(first);
+  assert.equal(home.assessment.type, 'home');
+  assert.deepEqual(engines.status().activeFallbacks, {});
+  await first.body.cancel();
+  const second = await home.repeat({ attempt: 2 });
+  assert.equal(await second.text(), '<p>results</p>');
+  assert.equal(nativeCalls, 1);
+  assert.equal(flareCalls, 2);
+  assert.equal(engines.status().activeFallbacks.fixture?.engine, 'flare');
 });
 
 test('FlareSolverr upstream errors stay out of the engine and search API responses', { timeout: 15000 }, async t => {
@@ -754,6 +796,25 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
       html(res, `<script>location.replace("${foreign}/target?private=location-secret")</script>`);
     } else if (path === '/to-challenge') {
       redirect(res, '/permanent-challenge');
+    } else if (path === '/challenge-to-home') {
+      html(res, '<title>Just a moment...</title><script>setTimeout(() => location.replace("/home-hop"), 150)</script>', 403,
+        { 'cf-mitigated': 'challenge' });
+    } else if (path === '/home-hop') {
+      redirect(res, '/ordinary-home', 302);
+    } else if (path === '/ordinary-home') {
+      html(res, '<title>Library</title><h1>Ordinary homepage</h1><script>void "/cdn-cgi/challenge-platform/example.js"</script>');
+    } else if (path === '/same-document-url') {
+      if (req.headers.cookie?.includes('navigated=1')) {
+        html(res, '<p>正在加载</p><script>setTimeout(() => {document.body.innerHTML = "<div id=content>正文 FRESH</div>"}, 350)</script>');
+      } else {
+        html(res, '<title>Just a moment...</title><div id="content">正文 STALE</div>'
+          + '<script>setTimeout(() => location.replace("/same-document-url"), 150)</script>',
+        403, { 'cf-mitigated': 'challenge', 'set-cookie': 'navigated=1; Path=/same-document-url' });
+      }
+    } else if (path === '/busy-home') {
+      html(res, '<title>Library</title><h1>Ordinary homepage</h1><script src="/never-completes.js"></script>');
+    } else if (path === '/never-completes.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' }).flushHeaders();
     } else if (path === '/permanent-challenge') {
       html(res, '<title>Just a moment...</title><script>void 0</script>', 403,
         { 'cf-mitigated': 'challenge', 'retry-after': '42' });
@@ -853,6 +914,42 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
     assert.deepEqual(await listPages(), baselinePages);
   });
 
+  await t.test('a challenge followed by an ordinary homepage settles inside the request budget', async () => {
+    const budget = AbortSignal.timeout(3000);
+    const response = await get('/challenge-to-home', { validate, signal: budget, requestId: 'home-fixture' });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /Ordinary homepage/u);
+    assert.equal(collectionPage(response).url, site + '/ordinary-home');
+    assert.equal(budget.aborted, false);
+    const outcome = logs.find(line => /code=unvalidated_200.*request_id=home-fixture/u.test(line));
+    assert.match(outcome, /nav_seq=2.*status=200.*budget_exhausted=false.*external_started=true/u);
+  });
+
+  await t.test('DOM captures follow the committed document even when its URL is unchanged', async () => {
+    const response = await get('/same-document-url', { validate, requestId: 'same-document-fixture' });
+    const body = await response.text();
+    assert.match(body, /正文 FRESH/u);
+    assert.doesNotMatch(body, /STALE/u);
+    assert.equal(response.status, 200);
+    assert.match(logs.find(line => /stage=dom_extracted_ok.*request_id=same-document-fixture/u.test(line)), /nav_seq=2 /u);
+  });
+
+  await t.test('the engine returns a classified terminal page without waiting for background load', async () => {
+    const signal = AbortSignal.timeout(3000);
+    const classifyPage = (body, finalUrl) => ({
+      valid: false,
+      type: 'home',
+      terminal: finalUrl === site + '/busy-home' && body.includes('Ordinary homepage'),
+      reason: 'returned_to_home',
+    });
+    const response = await get('/busy-home', { classifyPage, signal, requestId: 'busy-home-fixture' });
+    assert.equal(response.status, 200);
+    assert.equal(collectionPage(response).assessment.type, 'home');
+    assert.equal(signal.aborted, false);
+    assert.match(logs.find(line => /code=business_terminal.*request_id=busy-home-fixture/u.test(line)),
+      /status=200 page_type=home validation=false .*trigger=returned_to_home budget_exhausted=false/u);
+  });
+
   await t.test('classifies terminal responses, blocked redirects and redirect loops', async () => {
     for (const status of [307, 404, 429, 500, 503, 200]) {
       const response = await get(status === 307 ? '/terminal-307' : '/http-' + status, {
@@ -872,7 +969,7 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
     await assert.rejects(get('/to-challenge', { validate, signal: AbortSignal.timeout(1200) }), {
       reason: 'access_challenge', httpStatus: 403, retryAfter: 42,
     });
-    const log = logs.find(line => line.includes('code=access_challenge'));
+    const log = logs.find(line => /code=access_challenge.* status=403 /u.test(line));
     assert.match(log, /status_trail=.*307.*403/u);
     for (const field of ['final_url', 'content_type', 'nav_failure', 'stage', 'duration_ms', 'connect_ms', 'page_ms', 'location']) {
       assert.ok(log.includes(` ${field}=`), field);
