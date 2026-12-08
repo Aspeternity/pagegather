@@ -1,6 +1,7 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
 import { setTimeout as delay } from 'node:timers/promises';
+import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
 
 const origin = 'https://www.hetushu.com';
 const bookPath = /^\/(book\d?)\/(\d+)(?:\/index\.html|\/)?$/u;
@@ -87,7 +88,7 @@ function decodeEmail(value) {
 export function parseChapter(html, chapter, token) {
   const $ = load(html);
   const root = $('#content');
-  if (!root.children('h2').toArray().some((node) => collapse($(node).text()) === chapter.title)) throw new Error('网页标题与目录不一致。');
+  assertChapterTitle($, chapter);
   const mode = $('body').attr('data-randomtype');
   const nodes = root.contents().toArray().filter((node) => !$(node).hasClass('mask'));
   const end = nodes.findIndex((node) => node.name === 'div' && !$(node).hasClass('chapter'));
@@ -123,7 +124,22 @@ export function parseChapter(html, chapter, token) {
   return { content, images };
 }
 
-export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
+function assertChapterTitle($, chapter) {
+  if (!$('#content > h2').toArray().some(node => collapse($(node).text()) === chapter.title)) {
+    throw new Error('网页标题与目录不一致。');
+  }
+}
+
+function parseChapterPage(html, chapter) {
+  const $ = load(html);
+  if ($('body').attr('data-randomtype') !== 'substep') return { parsed: parseChapter(html, chapter) };
+  assertChapterTitle($, chapter);
+  const format = $('body').attr('data-doctype');
+  if (!['json', 'xml'].includes(format)) throw new Error('无法识别网页的章节顺序格式。');
+  return { html, orderUrl: new URL(`r${chapter.key}.${format}`, chapter.url).href };
+}
+
+export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () => 18000 } = {}) {
   let nextRequest = 0;
   let pauseUntil = 0;
   async function read(url, options = {}) {
@@ -132,46 +148,60 @@ export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
     nextRequest = start + requestGap;
     await delay(Math.max(start - Date.now(), 0));
     if (pauseUntil > Date.now()) await delay(pauseUntil - Date.now());
-    const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(18000) });
+    const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
     if (response.ok) return response;
     if (response.status === 429 || response.status === 503) {
-      const retry = Number(response.headers.get('retry-after')) || 15;
+      const retry = parseRetryAfterSeconds(response.headers.get('retry-after')) ?? 15;
       pauseUntil = Date.now() + Math.min(120000, Math.max(15000, retry * 1000));
     }
     await response.body?.cancel();
     throw new Error(`数据源返回 HTTP ${response.status}`);
   }
+
+  async function readPage(url, parse, headers, transportMessage) {
+    let response;
+    let html;
+    try {
+      response = await read(url, { headers, validate: html => Boolean(parse(html)) });
+      html = await readResponseText(response);
+    } catch (error) {
+      if (transportMessage && (error instanceof TypeError || error.name === 'TimeoutError')) {
+        throw new Error(transportMessage, { cause: error });
+      }
+      throw error;
+    }
+    try { return parse(html); }
+    catch (error) {
+      if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge' || looksLikeChallengeHtml(html)) {
+        throw new EngineError('和图书触发了访问验证，请稍后重试。', {
+          reason: 'access_challenge',
+          httpStatus: response.status,
+          retryAfter: parseRetryAfterSeconds(response.headers.get('retry-after')),
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
+
   return {
     id: 'hetushu', name: '和图书', reference,
     async search(query) {
       const url = new URL('/search/', origin);
       url.searchParams.set('keyword', query);
-      let html;
-      try {
-        // Requests from the site's search form include the same-origin referrer.
-        const response = await read(url.href, { headers: { referer: `${origin}/` } });
-        html = await response.text();
-      } catch (error) {
-        if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error;
-        throw new Error('暂时无法访问和图书的搜索服务，请稍后重试。', { cause: error });
-      }
-      return parseSearch(html);
+      // Requests from the site's search form include the same-origin referrer.
+      return readPage(url.href, parseSearch, { referer: `${origin}/` }, '暂时无法访问和图书的搜索服务，请稍后重试。');
     },
-    async catalog(ref) { return parseCatalog(await (await read(ref.url)).text(), ref); },
+    catalog: ref => readPage(ref.url, html => parseCatalog(html, ref)),
     async chapter(chapter) {
-      const html = await (await read(chapter.url)).text();
-      const $ = load(html);
-      let token;
-      if ($('body').attr('data-randomtype') === 'substep') {
-        const format = $('body').attr('data-doctype');
-        if (!['json','xml'].includes(format)) throw new Error('无法识别网页的章节顺序格式。');
-        const response = await read(new URL(`r${chapter.key}.${format}`, chapter.url).href, {
-          headers: { 'x-requested-with': 'XMLHttpRequest', 'content-type': 'application/x-www-form-urlencoded', referer: chapter.url },
-        });
-        token = response.status === 204 ? response.headers.get('token') : await response.text();
-      }
+      const { html, orderUrl, parsed } = await readPage(chapter.url, html => parseChapterPage(html, chapter));
+      if (parsed) return parsed;
+      const response = await read(orderUrl, {
+        headers: { 'x-requested-with': 'XMLHttpRequest', 'content-type': 'application/x-www-form-urlencoded', referer: chapter.url },
+      });
+      const token = response.status === 204 ? response.headers.get('token') : await readResponseText(response);
       return parseChapter(html, chapter, token);
     },
-    image: read,
+    image: (url) => read(url, { binary: true }),
   };
 }

@@ -3,19 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f6f1">
   <title>拾页</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/reader.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="frame topbar-inner">
-      <a class="brand" href="#search"><span class="brand-mark" aria-hidden="true"></span>拾页</a>
-      <nav aria-label="主导航"><a href="#search" id="search-link">搜书</a><a href="#library" id="library-link">我的书架</a></nav>
-    </div>
-  </header>
-  <main class="frame main" id="main">
-    <p class="muted" role="status">正在加载…</p>
-  </main>
+  <a class="skip" href="#main">跳到正文</a>
+  <aside class="sidebar" aria-label="拾页">
+    <a class="brand" href="#library"><img src="/mark.svg" alt=""><span>拾页<small lang="en">PageGather</small></span></a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#search" data-icon="compass">搜书</a>
+      <a href="#library" data-icon="library">我的书架</a>
+      <a href="#exports" data-icon="down">导出书籍</a>
+      <a href="#engines" data-icon="settings">采集引擎</a>
+    </nav>
+  </aside>
+  <header class="mobile-bar"><button type="button" id="open-nav" class="icon-button" aria-label="打开导航" aria-haspopup="dialog" data-icon="menu"></button><a href="#library" class="mobile-brand"><img src="/mark.svg" alt="">拾页</a></header>
+  <dialog id="mobile-nav" class="nav-drawer" aria-label="主导航"><button type="button" class="icon-button close-drawer" aria-label="关闭导航" data-icon="close"></button></dialog>
+  <main id="main" tabindex="-1"><p class="muted" role="status">正在加载…</p></main>
 </body>
 </html>
