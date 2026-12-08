@@ -124,13 +124,16 @@ test('search UI loads each source independently, appends distinct books and drop
   const first = page.locator('[data-search-source]').filter({ has: page.getByRole('heading', { name: '九九藏书网', exact: true }) });
   const other = page.locator('[data-search-source]').filter({ has: page.getByRole('heading', { name: '分页测试书源', exact: true }) });
   const more = first.getByRole('button', { name: '加载更多九九藏书网' });
+  const screenshot = async name => {
+    if (!process.env.TEST_SEARCH_SCREENSHOTS) return;
+    await mkdir(process.env.TEST_SEARCH_SCREENSHOTS, { recursive: true });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: join(process.env.TEST_SEARCH_SCREENSHOTS, name), fullPage: true });
+  };
   await search(baseQuery);
   await first.getByText('已加载 15 / 18 本').waitFor();
   assert.equal(await page.getByRole('button', { name: '加载更多和图书' }).count(), 0);
-  if (process.env.TEST_SEARCH_SCREENSHOTS) {
-    await mkdir(process.env.TEST_SEARCH_SCREENSHOTS, { recursive: true });
-    await page.screenshot({ path: join(process.env.TEST_SEARCH_SCREENSHOTS, 'search-pagination-first-page.png'), fullPage: true });
-  }
+  await screenshot('search-pagination-first-page.png');
   await other.getByRole('button', { name: '加载更多分页测试书源' }).click();
   await otherStarted.promise;
   await more.click();
@@ -144,9 +147,7 @@ test('search UI loads each source independently, appends distinct books and drop
   otherFinish.resolve();
   await other.getByText('已加载 2 / 2 本').waitFor();
   assert.deepEqual(await other.locator('.result-card h3').allTextContents(), ['独立书源首条', '独立书源第二条']);
-  if (process.env.TEST_SEARCH_SCREENSHOTS) {
-    await page.screenshot({ path: join(process.env.TEST_SEARCH_SCREENSHOTS, 'search-pagination-all-results.png'), fullPage: true });
-  }
+  await screenshot('search-pagination-all-results.png');
 
   await search('旧关键词');
   await first.getByRole('heading', { name: '旧关键词首页' }).waitFor();
