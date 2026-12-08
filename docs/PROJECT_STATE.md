@@ -1,5 +1,10 @@
 # 拾页项目状态
 
+## v0.2.1 · 2026-12-08
+
+- 九九藏书网搜索及镜像发布变更通过 PR #3 以 Merge Commit `ba160d2` 集成到 `main`，保留四个开发提交。合并文件树与最终 PR CI 一致。真实 Chromium CDP 全量测试 52 项通过，零失败、零跳过，Docker 构建通过。[集成 PR](https://github.com/Aspeternity/pagegather/pull/3) · [集成 CI](https://github.com/Aspeternity/pagegather/actions/runs/48080754613)
+- 应用与 npm 锁文件版本为 `0.2.1`。镜像地址为 `ghcr.io/aspeternity/pagegather:v0.2.1` 和 `ghcr.io/aspeternity/pagegather:latest`，固定镜像的 Digest 和发布验证记录见版本说明。[GitHub Release](https://github.com/Aspeternity/pagegather/releases/tag/v0.2.1)
+
 ## v0.2.0 实机验收与九九藏书网专项修复
 
 - 用户在 v0.2.0 实机观察到搜索经访问验证跳到普通首页，拾页仍等待约 60 秒并误报挑战。
@@ -18,7 +23,7 @@
 ### v0.2.1 镜像发布准备
 
 - 版本标签推送通过 CI 后发布到 GHCR。正式版本从同一个镜像 Digest 更新版本标签和 `latest`，预发布只发布版本标签。串行发布并比较当前镜像的正式版本，防止旧版补发或工作流重跑回退 `latest`。
-- README 默认使用 `ghcr.io/aspeternity/pagegather:latest` 部署，保留版本和 Digest 固定方式。正式发布的工作流会实际拉取两个标签并核对 Digest，生产仓库的验证待 `v0.2.1` 发布时执行。
+- README 默认使用 `ghcr.io/aspeternity/pagegather:latest` 部署，保留版本和 Digest 固定方式。正式发布的工作流会实际拉取两个标签并核对 Digest。
 - 15 项受控用例通过，覆盖预发布、补发、重跑、部分发布恢复及异常响应。使用真实 Docker 和隔离仓库完成 6 组推送与拉取演练，确认正式版本的两个标签 Digest 一致，并验证预发布、旧版补发和重跑对 `latest` 的影响。
 
 ## v0.2.0 · 2026-12-08
