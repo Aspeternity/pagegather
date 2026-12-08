@@ -26,8 +26,25 @@
 
 真实浏览器用例使用本地受控 HTTP 服务，覆盖同源 307 链、Cookie 同地址跳转、JS 和 POST 导航、慢速跳转及异步 DOM、保留原始正文、跨端口拦截、子框架与样式表、弹窗、终端 HTTP 状态和跳转循环、流式响应超限、调用方取消和超时，以及 CDP 页面回到基线。FlareSolverr 用例由受控 `/v1` 桩服务提供 API 响应。
 
-### 待验证事项
+专项修复提交 `9e2e848` 的 GitHub Actions 测试与 Docker 镜像构建已通过。项目所有者已确认 PR #1 的独立审查完成，认可本轮专项修复方向。[运行记录](https://github.com/Aspeternity/pagegather/actions/runs/48023751312)
 
-- 持证 CloakBrowser、真实 FlareSolverr 实例及和图书、九九藏书网线上站点的实机联调。
-- 本机无 Docker CLI，镜像构建由 Draft PR 的 GitHub Actions 检查。
-- ChatGPT 独立审查。
+## 发布前收尾
+
+### 最终集成路径
+
+收尾前核对了 `origin/main`（`e9b630f`）到 `codex/browser-engine-lifecycle`（`9e2e848`）的全部 12 个提交和 37 个文件差异。开发分支相对 `main` 为领先 12 个、落后 0 个提交。模拟合并生成的文件树与开发分支一致。
+
+| 提交范围 | 包含的成果 |
+| --- | --- |
+| `645c3fb` 至 `31ecc8d`，10 个提交 | 书稿编辑和格式转换，书架工作区、搜索和阅读状态，导出选择与排版，沉浸式阅读、续读、连续切章、正文搜索和书签 |
+| `ed60818` | 外置 CDP 与 FlareSolverr 引擎、按书源配置和自动回退、九九藏书网及回归基线 |
+| `9e2e848` | 浏览器采集导航、响应生命周期和两个书源的业务判定修复 |
+
+最终通过以 `main` 为基分支的集成 PR 合并完整的 `codex/browser-engine-lifecycle`，选用保留提交历史的合并方式。PR #1 继续以 `ed60818` 为专项审查基线。集成前重新对远端 `main` 检查祖先关系与完整差异。本轮在开发分支执行验证。[专项审查 PR](https://github.com/Aspeternity/pagegather/pull/1)
+
+### CI、脱敏和读取预算
+
+- GitHub Actions 安装锁文件对应的 Chromium 和系统依赖。测试前验证浏览器可执行文件，随后执行含真实 CDP 的全量测试和 Docker 镜像构建。有浏览器的 CI 步骤必须实际运行导航、状态、超时、取消和清理用例。[SeekBell 浏览器验证参考](https://github.com/Aspeternity/seekbell/blob/25651ef23796370fefbc8adb15f06a341e3aea8c/.github/workflows/ci.yml)
+- 诊断保留导航阶段、HTTP 状态轨迹、站点来源、预期的媒体类型和浏览器错误代码。URL 凭据、路径、查询、片段、媒体参数及上游任意错误文本均从日志输出中脱敏。FlareSolverr 连接测试和搜索 API 使用固定的错误提示。
+- HTML、顺序令牌、自动回退检查以及 CDP 读取继续使用现有 10 MiB 数据预算，按实际读取或解压后的字节累计。CDP 在将 DOM 传回 Node.js 前检查大小。FlareSolverr 在解析 JSON 前对传输封装做流式限制，预算计入 JSON 最坏转义膨胀和服务元数据，解码后的正文仍按 10 MiB 检查。
+- 仍待持证 CloakBrowser、真实 FlareSolverr 实例及两个线上书源的实机联调。当前 GitHub Actions 验证结果见 [PR #1 检查](https://github.com/Aspeternity/pagegather/pull/1/checks)。

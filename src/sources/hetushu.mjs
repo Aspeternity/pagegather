@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
 import { setTimeout as delay } from 'node:timers/promises';
-import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds } from '../collection-engines.mjs';
+import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
 
 const origin = 'https://www.hetushu.com';
 const bookPath = /^\/(book\d?)\/(\d+)(?:\/index\.html|\/)?$/u;
@@ -163,7 +163,7 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
     let html;
     try {
       response = await read(url, { headers, validate: html => Boolean(parse(html)) });
-      html = await response.text();
+      html = await readResponseText(response);
     } catch (error) {
       if (transportMessage && (error instanceof TypeError || error.name === 'TimeoutError')) {
         throw new Error(transportMessage, { cause: error });
@@ -199,7 +199,7 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
       const response = await read(orderUrl, {
         headers: { 'x-requested-with': 'XMLHttpRequest', 'content-type': 'application/x-www-form-urlencoded', referer: chapter.url },
       });
-      const token = response.status === 204 ? response.headers.get('token') : await response.text();
+      const token = response.status === 204 ? response.headers.get('token') : await readResponseText(response);
       return parseChapter(html, chapter, token);
     },
     image: (url) => read(url, { binary: true }),

@@ -16,7 +16,15 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Install Chromium for CDP tests
+        run: npx --no-install playwright-core install --with-deps --no-shell chromium
+      - name: Run tests with real Chromium CDP
+        timeout-minutes: 5
+        run: |
+          export TEST_CHROMIUM="$(node -p "require('playwright-core').chromium.executablePath()")"
+          test -x "$TEST_CHROMIUM"
+          "$TEST_CHROMIUM" --version
+          npm test
       - run: docker build -t pagegather:ci .
   publish:
     needs: test

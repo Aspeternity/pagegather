@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 import {
   EngineError,
@@ -12,12 +15,14 @@ import {
   engineDefaults,
   normalizeSettings,
   parseRetryAfterSeconds,
+  readResponseText,
   resolveCdpWebSocketUrl,
   sanitizeHeaderForLog,
   sanitizeNavErrorForLog,
   sanitizeUrlForLog,
   validateSettings,
 } from '../src/collection-engines.mjs';
+import { maxImageSize } from '../src/assets.mjs';
 import { create99csw } from '../src/sources/99csw.mjs';
 import { createHetushu } from '../src/sources/hetushu.mjs';
 import { openLibrary } from '../src/library.mjs';
@@ -399,14 +404,15 @@ test('FlareSolverr disables direct cookie reuse automatically when direct reques
   await assert.rejects(broken99.search('测试'), /FlareSolverr 请求失败：无法连接/u);
 });
 
-test('diagnostics redact URL credentials, queries, fragments and browser call logs', () => {
-  assert.equal(sanitizeUrlForLog('https://user:pw@fixture.test/path?q=secret#fragment'), 'https://fixture.test/path?<redacted>');
-  assert.equal(sanitizeUrlForLog('//user:pw@fixture.test/path?q=secret#fragment'), '//fixture.test/path?<redacted>');
-  assert.equal(sanitizeUrlForLog('/path?q=secret#fragment'), '/path?<redacted>');
-  assert.equal(sanitizeHeaderForLog('text/html\r\n\tother'), 'text/html other');
-  assert.equal(sanitizeHeaderForLog('a'.repeat(120)).length, 80);
-  assert.equal(sanitizeNavErrorForLog('Failed https://user:pw@fixture.test/path?q=secret\nCall log:\nsecret'), 'Failed https://fixture.test/path?<redacted>');
-  assert.equal(sanitizeNavErrorForLog('Failed ws://fixture.test/devtools/browser/secret'), 'Failed ws:<redacted>');
+test('diagnostics keep the origin, media type and recognized browser code while redacting upstream data', () => {
+  assert.equal(sanitizeUrlForLog('https://user:pw@fixture.test/path-secret?q=secret#fragment'), 'https://fixture.test/<redacted>?<redacted>');
+  assert.equal(sanitizeUrlForLog('//user:pw@fixture.test/path-secret?q=secret#fragment'), '//fixture.test/<redacted>?<redacted>');
+  assert.equal(sanitizeUrlForLog('/path-secret?q=secret#fragment'), '<redacted>?<redacted>');
+  assert.equal(sanitizeUrlForLog('ws://fixture.test/devtools/browser/private-id'), 'ws:<redacted>');
+  assert.equal(sanitizeHeaderForLog('text/html; token=secret'), 'text/html');
+  assert.equal(sanitizeHeaderForLog('text/html\r\n\tother'), '<redacted>');
+  assert.equal(sanitizeNavErrorForLog('page.goto: net::ERR_TIMED_OUT at https://user:pw@fixture.test/path-secret?q=secret\nCall log:\nsecret'), 'ERR_TIMED_OUT');
+  assert.equal(sanitizeNavErrorForLog('Authorization: Bearer opaque-secret'), '<redacted>');
   assert.equal(parseRetryAfterSeconds('42'), 42);
   assert.equal(parseRetryAfterSeconds('Tue, 08 Dec 2026 00:00:10 GMT', Date.UTC(2026, 11, 8)), 10);
   assert.equal(parseRetryAfterSeconds('invalid'), null);
@@ -431,7 +437,9 @@ test('native fallback and FlareSolverr prioritize valid business HTML and classi
       case '/invalid': solution.status = 101; break;
       case '/invalid-body': delete solution.response; solution.headers = {}; break;
       case '/http-503': solution.status = 503; solution.headers = {}; break;
-      case '/timeout': data = { status: 'error', message: 'Challenge timed out' }; break;
+      case '/timeout/path-secret':
+        data = { status: 'error', message: 'Challenge timed out\nAuthorization: Bearer service-secret; Cookie: session=cookie-secret' };
+        break;
     }
     res.end(JSON.stringify(data));
   });
@@ -456,9 +464,123 @@ test('native fallback and FlareSolverr prioritize valid business HTML and classi
     await assert.rejects(get(path), { reason: 'engine_response_error' });
   }
   assert.equal((await get('/http-503')).status, 503);
-  await assert.rejects(get('/timeout'), { reason: 'page_load_timeout' });
+  await assert.rejects(get('/timeout/path-secret'), {
+    reason: 'page_load_timeout',
+    message: 'FlareSolverr 请求超时，请检查服务负载或调大超时设置。',
+  });
   assert.ok(logs.some(line => /code=access_challenge.*page_ms=7/u.test(line)));
-  assert.doesNotMatch(logs.join('\n'), /flare-secret/u);
+  assert.doesNotMatch(logs.join('\n'), /flare-secret|service-secret|cookie-secret|path-secret/u);
+});
+
+test('FlareSolverr upstream errors stay out of the engine and search API responses', { timeout: 15000 }, async t => {
+  const flare = await serve(t, (req, res) => {
+    if (req.url === '/') {
+      res.end(JSON.stringify({ msg: 'FlareSolverr is ready!', version: '3.4.1' }));
+      return;
+    }
+    res.writeHead(502).end(JSON.stringify({
+      status: 'error',
+      message: 'Upstream failed at https://user:password@fixture.test/path-token?token=query-secret\nCookie: session=cookie-secret',
+    }));
+  });
+  const data = await mkdtemp(join(tmpdir(), 'pagegather-engine-api-'));
+  const socket = createServer();
+  const listening = once(socket, 'listening');
+  socket.listen(0, '127.0.0.1');
+  await listening;
+  const { port } = socket.address();
+  await new Promise(resolve => socket.close(resolve));
+
+  const app = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: new URL('../', import.meta.url),
+    env: { ...process.env, PORT: String(port), DATA_DIR: data },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const stopped = once(app, 'close');
+  t.after(async () => {
+    app.kill();
+    await stopped;
+    await rm(data, { recursive: true, force: true, maxRetries: 3 });
+  });
+  await Promise.race([
+    once(app.stdout, 'data'),
+    stopped.then(([code]) => assert.fail(`Server exited before listening (${code})`)),
+  ]);
+  const base = `http://127.0.0.1:${port}`;
+  const testResponse = await fetch(base + '/api/engines/flare/test', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ flare }),
+  });
+  assert.equal(testResponse.status, 502);
+  assert.deepEqual(await testResponse.json(), { error: 'FlareSolverr 请求失败（HTTP 502）。' });
+  const settings = await fetch(base + '/api/engines', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...engineDefaults, flare, flareSession: false, sources: { hetushu: 'flare' } }),
+  });
+  assert.equal(settings.status, 200);
+  const search = await fetch(base + '/api/search?q=sample&source=hetushu');
+  const [source] = await search.json();
+  assert.equal(source.error, 'FlareSolverr 请求失败（HTTP 502）。');
+});
+
+test('bounded reads accept the existing byte limit and cancel oversized native and compressed responses', async t => {
+  const exact = new Response(Buffer.alloc(maxImageSize, 65));
+  assert.equal((await readResponseText(exact)).length, maxImageSize);
+  const firstChunk = Buffer.alloc(maxImageSize, 65);
+  let cancellations = 0;
+  const excessive = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(firstChunk);
+      controller.enqueue(Uint8Array.of(65));
+    },
+    cancel() { cancellations++; },
+  }), { headers: { 'content-type': 'text/html' } });
+  for (const adapter of [create99csw, createHetushu]) {
+    const source = adapter({ requestGap: 0, fetcher: async () => excessive() });
+    await assert.rejects(source.search('样本'), { reason: 'response_too_large' });
+  }
+  assert.equal(cancellations, 2);
+
+  const gzip = gzipSync(Buffer.alloc(maxImageSize + 1, 65));
+  const site = await serve(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip', 'content-length': gzip.length }).end(gzip);
+  });
+  await assert.rejects(readResponseText(await fetch(site)), { reason: 'response_too_large' });
+  const flare = await serve(t, async (req, res) => {
+    const { url } = await readJson(req);
+    res.end(JSON.stringify({ status: 'ok', solution: { url, status: 200, response: '<p>fallback</p>' } }));
+  });
+  const config = {
+    ...engineDefaults, flare, flareSession: false, sources: { hetushu: 'native' }, fallbacks: { hetushu: 'flare' },
+  };
+  const engines = collectionEngines(() => config);
+  t.after(() => engines.close());
+  const fallback = await engines.fetcher('hetushu')(site, { validate: text => text === '<p>fallback</p>' });
+  assert.equal(await fallback.text(), '<p>fallback</p>');
+});
+
+test('FlareSolverr caps its JSON envelope before parsing and applies the existing limit to decoded HTML', async t => {
+  const target = 'https://fixture.test';
+  const atLimit = '\n'.repeat(maxImageSize);
+  const flare = await serve(t, async (req, res) => {
+    const { url } = await readJson(req);
+    if (url.endsWith('/envelope')) {
+      res.writeHead(200, { 'content-length': 100 * maxImageSize });
+      res.flushHeaders();
+      return;
+    }
+    const response = url.endsWith('/oversize') ? atLimit + 'x' : atLimit;
+    res.end(JSON.stringify({ status: 'ok', solution: { url, status: 200, response } }));
+  });
+  const config = {
+    ...engineDefaults, flare, flareSession: false, flareReuseCookies: false, sources: { hetushu: 'flare' },
+  };
+  const engines = collectionEngines(() => config, { logger: { warn() {}, debug() {} } });
+  t.after(() => engines.close());
+  const get = path => engines.fetcher('hetushu')(target + path, { signal: AbortSignal.timeout(5000) });
+  await assert.rejects(get('/envelope'), { reason: 'response_too_large', stage: 'request_v1' });
+  await assert.rejects(get('/oversize'), { reason: 'response_too_large', stage: 'size_limit' });
+  assert.equal((await (await get('/exact')).arrayBuffer()).byteLength, maxImageSize);
 });
 
 test('source validators preserve successful business pages and surface genuine access errors', async () => {
@@ -603,6 +725,12 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
       html(res, '<meta http-equiv="refresh" content="0; url=/valid">');
     } else if (path === '/dom') {
       html(res, '<div>努力加载中…</div><script>setTimeout(() => document.body.innerHTML = "<div id=content>正文</div>", 900)</script>');
+    } else if (path === '/oversize-dom') {
+      html(res, '<title>Loading...</title><div>努力加载中…</div>'
+        + `<script>document.body.append('a'.repeat(${maxImageSize + 1}))</script>`);
+    } else if (path === '/oversize.bin') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': maxImageSize + 1 });
+      res.flushHeaders();
     } else if (path === '/framed') {
       html(res, '<iframe src="/frame-redirect"></iframe><iframe src="/frame-foreign"></iframe>'
         + '<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/foreign-style.css">'
@@ -641,7 +769,19 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
       res.writeHead(200, { 'content-type': 'text/html' });
       res.write('<!doctype html><body>');
       slowStarted?.();
-      if (path === '/oversize') res.write(Buffer.alloc(11 * 1024 * 1024, 65));
+      if (path === '/oversize') {
+        const chunk = Buffer.alloc(256 * 1024, 65);
+        let sent = 0;
+        // Keep the response open after crossing the limit so the test exercises streaming enforcement.
+        const stream = setInterval(() => {
+          if (res.destroyed || sent >= 11 * 1024 * 1024) clearInterval(stream);
+          else if (!res.writableNeedDrain) {
+            res.write(chunk);
+            sent += chunk.length;
+          }
+        }, 5);
+        res.once('close', () => clearInterval(stream));
+      }
     } else {
       res.end(`${req.headers.referer ?? 'no referrer'}|${req.headers.cookie ?? ''}`);
     }
@@ -742,7 +882,9 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
 
   await t.test('releases the only slot after oversized streams, timeouts and caller cancellation', async () => {
     config.concurrency = 1;
-    await assert.rejects(get('/oversize', { signal: AbortSignal.timeout(3000) }), { reason: 'response_too_large' });
+    await assert.rejects(get('/oversize', { signal: AbortSignal.timeout(6000) }), { reason: 'response_too_large' });
+    await assert.rejects(get('/oversize.bin', { binary: true, signal: AbortSignal.timeout(3000) }), { reason: 'response_too_large' });
+    await assert.rejects(get('/oversize-dom', { validate }), { reason: 'response_too_large', stage: 'dom_snapshot' });
     await assert.rejects(get('/hang', { signal: AbortSignal.timeout(900) }), { reason: 'page_load_timeout' });
     await assert.rejects(get('/hang', { binary: true, signal: AbortSignal.timeout(900) }), { reason: 'page_load_timeout' });
     await assert.rejects(get('/waiting-redirect', { validate, signal: AbortSignal.timeout(900) }), {

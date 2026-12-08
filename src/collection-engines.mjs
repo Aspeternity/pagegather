@@ -10,6 +10,8 @@ const MAX_NAV_HOPS = 12;
 const LIFECYCLE_POLL_MS = 250;
 const CLEANUP_GRACE_MS = 3000;
 const MAX_DIAG_STATUS_EVENTS = 16;
+// A JSON string can encode one byte as six ASCII characters, plus the service metadata.
+const FLARE_JSON_MAX_BYTES = 6 * maxImageSize + 1024 * 1024;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const STRIPPED_HEADERS = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive']);
@@ -20,7 +22,13 @@ const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?/iu;
 const CLIENT_NAV_SCRIPT_RE = /(?:window|document|top|self)?\.?location(?:\.href|\.replace|\.assign)?\s*[=(]/iu;
 const FORM_SUBMIT_RE = /<form\b[\s\S]{0,4096}\.submit\s*\(/iu;
 const ASYNC_LOADING_RE = /努力加载中|正在加载|loading(?:\.{3}|…)/iu;
-const URL_IN_TEXT_RE = /(?:https?|wss?):\/\/[^\s'"<>]+/giu;
+const NAV_ERROR_CODE = /^(?:page\.goto:\s*)?(?:net::)?(ERR_(?:ABORTED|BLOCKED_BY_CLIENT|TOO_MANY_REDIRECTS|TIMED_OUT|CONNECTION_(?:CLOSED|REFUSED|RESET)|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|EMPTY_RESPONSE|UNSAFE_PORT|CERT_(?:AUTHORITY_INVALID|COMMON_NAME_INVALID|DATE_INVALID)))(?=\s|$)/u;
+const LOG_CONTENT_TYPES = new Set([
+  'text/html', 'application/xhtml+xml', 'text/plain', 'text/css', 'application/json',
+  'application/xml', 'text/xml', 'application/octet-stream',
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp',
+]);
+const flareSessionFailures = new WeakMap();
 const NUMERIC_HOST_LABEL_RE = /^(?:0x[0-9a-f]+|[0-9]+)$/iu;
 
 export class EngineError extends Error {
@@ -105,46 +113,39 @@ export function sanitizeUrlForLog(rawUrl) {
   if (rawUrl === undefined || rawUrl === null) return '-';
   const cleaned = String(rawUrl).replace(/[\r\n\t\x00-\x1f\x7f]+/gu, ' ').trim();
   if (!cleaned) return '-';
-  if (/^[a-z][a-z\d+.-]*:/iu.test(cleaned)) {
-    const parsed = URL.parse(cleaned);
+  const absolute = /^[a-z][a-z\d+.-]*:/iu.test(cleaned);
+  const networkPath = cleaned.startsWith('//');
+  if (absolute || networkPath) {
+    const parsed = URL.parse(networkPath ? `https:${cleaned}` : cleaned);
     if (!parsed) return '<invalid-url>';
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return `${parsed.protocol}<redacted>`;
     }
     const suffix = parsed.search ? '?<redacted>' : '';
-    return `${parsed.origin}${parsed.pathname || '/'}${suffix}`.slice(0, 200);
-  }
-  if (cleaned.startsWith('//')) {
-    const parsed = URL.parse(`https:${cleaned}`);
-    if (!parsed) return '<invalid-url>';
-    const suffix = parsed.search ? '?<redacted>' : '';
-    return `//${parsed.host}${parsed.pathname || '/'}${suffix}`.slice(0, 200);
+    const origin = networkPath ? `//${parsed.host}` : parsed.origin;
+    const path = parsed.pathname === '/' ? '/' : '/<redacted>';
+    return `${origin}${path}${suffix}`.slice(0, 200);
   }
   const noHash = cleaned.split('#', 1)[0];
   const qIdx = noHash.indexOf('?');
   const path = qIdx === -1 ? noHash : noHash.slice(0, qIdx);
   const suffix = qIdx === -1 ? '' : '?<redacted>';
-  const result = `${path}${suffix}`.slice(0, 200);
-  return result || '-';
+  return `${path === '/' ? '/' : path ? '<redacted>' : ''}${suffix}` || '-';
 }
 
-export function sanitizeHeaderForLog(value, maxLen = 80) {
+export function sanitizeHeaderForLog(value) {
   if (value === undefined || value === null) return '-';
-  const cleaned = String(value).replace(/[\r\n\t\x00-\x1f\x7f]+/gu, ' ').trim();
-  return cleaned ? cleaned.slice(0, maxLen) : '-';
+  const mimeType = String(value).split(';', 1)[0].trim().toLowerCase();
+  return LOG_CONTENT_TYPES.has(mimeType) ? mimeType : '<redacted>';
 }
 
 export function sanitizeNavErrorForLog(raw) {
   if (raw === undefined || raw === null) return '-';
-  const text = typeof raw === 'object'
-    ? String(raw.errorText || raw.message || '')
-    : String(raw);
-  let cleaned = text.replace(/[\r\n\t\x00-\x1f\x7f]+/gu, ' ').trim();
-  const callLogIdx = cleaned.indexOf('Call log:');
-  if (callLogIdx !== -1) cleaned = cleaned.slice(0, callLogIdx).trim();
-  if (!cleaned) return '-';
-  cleaned = cleaned.replace(URL_IN_TEXT_RE, match => sanitizeUrlForLog(match));
-  return cleaned.slice(0, 160) || '-';
+  if (raw.name === 'AbortError' || raw.name === 'TimeoutError') return raw.name;
+  const text = typeof raw === 'object' ? raw.errorText || raw.message : raw;
+  if (typeof text !== 'string' || !text) return '-';
+  if (text === '<redacted>') return text;
+  return NAV_ERROR_CODE.exec(text)?.[1] ?? '<redacted>';
 }
 
 function getHeaderCaseInsensitive(headers, name) {
@@ -542,10 +543,52 @@ export function validateSettings(input, ids) {
   return config;
 }
 
+async function readResponseBytes(response, maxBytes = maxImageSize, stage = 'read_body') {
+  if (!response.body) return Buffer.alloc(0);
+  const tooLarge = () => new EngineError('采集内容超过大小上限。', {
+    reason: 'response_too_large', httpStatus: response.status, stage,
+  });
+  const encoding = response.headers.get('content-encoding')?.toLowerCase();
+  if ((!encoding || encoding === 'identity') && Number(response.headers.get('content-length')) > maxBytes) {
+    void response.body.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  const reader = response.body.getReader();
+  let buffer = Buffer.alloc(0);
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return buffer.subarray(0, length);
+      const required = length + value.byteLength;
+      if (required > maxBytes) throw tooLarge();
+      if (required > buffer.length) {
+        const next = Buffer.allocUnsafe(Math.min(maxBytes, Math.max(required, 2 * buffer.length)));
+        buffer.copy(next, 0, 0, length);
+        buffer = next;
+      }
+      buffer.set(value, length);
+      length = required;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function readResponseText(response, maxBytes, stage) {
+  return stripUtf8Bom(await readResponseBytes(response, maxBytes, stage)).toString('utf8');
+}
+
 async function discover(endpoint, signal) {
   const res = await fetch(endpoint, { redirect: 'error', signal });
-  if (!res.ok) throw new EngineError(`服务返回 HTTP ${res.status}。`, { reason: 'engine_response_error', httpStatus: res.status });
-  return res.json();
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    throw new EngineError(`服务返回 HTTP ${res.status}。`, { reason: 'engine_response_error', httpStatus: res.status });
+  }
+  return JSON.parse(await readResponseText(res, maxImageSize, 'service_discovery'));
 }
 
 export async function checkFlare(address, signal) {
@@ -580,8 +623,9 @@ async function callFlareV1(address, payload, signal) {
     });
   }
   let data;
-  try { data = await res.json(); }
+  try { data = JSON.parse(await readResponseText(res, FLARE_JSON_MAX_BYTES, 'request_v1')); }
   catch (error) {
+    if (error instanceof EngineError) throw error;
     if (signal?.aborted) {
       if (signal.reason?.name !== 'TimeoutError') throw signal.reason;
       throw new EngineError('FlareSolverr 请求超时，请检查服务负载或调大超时设置。', {
@@ -589,25 +633,29 @@ async function callFlareV1(address, payload, signal) {
       });
     }
     throw new EngineError(`FlareSolverr 返回了无效响应（HTTP ${res.status}）。`, {
-      cause: error,
       reason: 'engine_response_error',
       httpStatus: res.status,
     });
   }
   if (!res.ok || data?.status !== 'ok') {
-    const detail = typeof data?.message === 'string' && data.message.trim() ? data.message.trim() : `HTTP ${res.status}`;
-    const lower = detail.toLowerCase();
-    const reason = /timeout|timed out/iu.test(lower)
+    const detail = typeof data?.message === 'string' ? data.message.slice(0, 1024) : '';
+    const reason = /timeout|timed out/iu.test(detail)
       ? 'page_load_timeout'
-      : /challenge|captcha/iu.test(lower)
+      : /challenge|captcha/iu.test(detail)
         ? 'access_challenge'
         : 'engine_response_error';
-    const err = new EngineError(`FlareSolverr 请求失败：${detail}`, {
+    const message = reason === 'page_load_timeout'
+      ? 'FlareSolverr 请求超时，请检查服务负载或调大超时设置。'
+      : reason === 'access_challenge'
+        ? '站点触发了访问验证，请稍后重试。'
+        : `FlareSolverr 请求失败（HTTP ${res.status}）。`;
+    const err = new EngineError(message, {
       reason,
       httpStatus: reason === 'engine_response_error' && res.status !== 200 ? res.status : undefined,
       retryAfter: parseRetryAfterSeconds(res.headers.get('retry-after')),
     });
-    err.flareMessage = detail;
+    if (/already exists/iu.test(detail)) flareSessionFailures.set(err, 'exists');
+    else if (/session.*(?:not|does not|doesn't)\s+exist|invalid session/iu.test(detail)) flareSessionFailures.set(err, 'missing');
     throw err;
   }
   return data;
@@ -694,7 +742,7 @@ async function inspectBlockedResponse(response, options = {}) {
   const isHtmlLike = !contentType || contentType.includes('text/html') || contentType.includes('application/xhtml');
   if (response.status === 200) {
     if (!isHtmlLike && !cfMitigated && typeof options.validate !== 'function') return { blocked: false, response };
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await readResponseBytes(response);
     const text = stripUtf8Bom(buffer.toString('utf8'));
     const rebuilt = new Response(buffer, { status: response.status, headers: sanitizeHeaders(response.headers) });
     const validated = checkValidate(text, options);
@@ -705,7 +753,7 @@ async function inspectBlockedResponse(response, options = {}) {
   if (isBlockedStatus(response)) return { blocked: true, response };
   if (!isHtmlLike) return { blocked: false, response };
   if (response.status !== 503 && response.status !== 429) return { blocked: false, response };
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = await readResponseBytes(response);
   const text = stripUtf8Bom(buffer.toString('utf8'));
   const rebuilt = new Response(buffer, { status: response.status, headers: sanitizeHeaders(response.headers) });
   return { blocked: response.status === 503 || looksLikeChallengeHtml(text), response: rebuilt };
@@ -803,11 +851,11 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
   }
 
   const cleanedText = typeof solution.response === 'string' ? stripUtf8Bom(solution.response) : '';
-  const body = Buffer.from(cleanedText, 'utf8');
-  if (body.byteLength > maxImageSize) {
+  if (Buffer.byteLength(cleanedText, 'utf8') > maxImageSize) {
     emitLog('warn', 'response_too_large', 'size_limit', { status, contentType, finalUrl });
     throw new EngineError('采集内容超过大小上限。', { reason: 'response_too_large', httpStatus: status, stage: 'size_limit' });
   }
+  const body = Buffer.from(cleanedText, 'utf8');
 
   if (status === 200) {
     const validated = checkValidate(cleanedText, options);
@@ -915,23 +963,34 @@ async function inContextFetch(page, url, options, { signal, deadline, started, c
         const timer = setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), timeoutMs);
         try {
           const response = await fetch(url, { headers, referrer, redirect, credentials: 'include', signal: controller.signal });
-          const chunks = [];
+          let buffer = new Uint8Array();
           let length = 0;
           if (response.body) {
+            const encoding = response.headers.get('content-encoding')?.toLowerCase();
+            if ((!encoding || encoding === 'identity') && Number(response.headers.get('content-length')) > limit) {
+              void response.body.cancel();
+              throw new Error('RESPONSE_TOO_LARGE');
+            }
             const reader = response.body.getReader();
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
-              length += value.length;
-              if (length > limit) { await reader.cancel(); throw new Error('RESPONSE_TOO_LARGE'); }
-              chunks.push(value);
+              const required = length + value.length;
+              if (required > limit) { await reader.cancel(); throw new Error('RESPONSE_TOO_LARGE'); }
+              if (required > buffer.length) {
+                const next = new Uint8Array(Math.min(limit, Math.max(required, 2 * buffer.length)));
+                next.set(buffer.subarray(0, length));
+                buffer = next;
+              }
+              buffer.set(value, length);
+              length = required;
             }
           }
           const data = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result.split(',')[1]);
             reader.onerror = () => reject(reader.error);
-            reader.readAsDataURL(new Blob(chunks));
+            reader.readAsDataURL(new Blob([buffer.subarray(0, length)]));
           });
           return { status: response.status, headers: [...response.headers], data };
         } finally {
@@ -1749,7 +1808,33 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       const rem = remainingMs();
       if (rem <= 50 || signal?.aborted) return { acceptedHtml: null, domHtml: null };
       const outcome = await raceWithControls(
-        page.content(),
+        page.evaluate(limit => {
+          const root = document.documentElement;
+          const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+          // Check a lower bound before asking the renderer to serialize a large generated DOM.
+          let units = doctype.length;
+          if (root) {
+            const voidElements = /^(?:area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr)$/u;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ALL, node => {
+              const parent = node.parentElement;
+              // HTML serialization omits children inserted into void elements by scripts.
+              return parent?.namespaceURI === 'http://www.w3.org/1999/xhtml' && voidElements.test(parent.localName)
+                ? NodeFilter.FILTER_REJECT
+                : NodeFilter.FILTER_ACCEPT;
+            });
+            for (let node = walker.currentNode; node; node = walker.nextNode()) {
+              units += node.nodeValue?.length ?? 0;
+              if (node.nodeType === Node.ELEMENT_NODE) {
+                units += node.localName.length + 2;
+                for (const attr of node.attributes) units += attr.localName.length + attr.value.length;
+              }
+              if (units > limit) return { tooLarge: true };
+            }
+          }
+          const html = doctype + (root?.outerHTML ?? '');
+          if (html.length > limit || new Blob([html]).size > limit) return { tooLarge: true };
+          return { html };
+        }, maxImageSize),
         { timeoutMs: Math.min(2000, Math.max(50, rem)), signal },
       );
       if (unsafeRedirectEvent.isSet()) throwRedirectBlocked('dom_snapshot', diagState.status);
@@ -1757,22 +1842,17 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       if (signal.aborted && signal.reason?.name !== 'TimeoutError') {
         throwTimeoutOrAbort('dom_snapshot', signal.reason, statusCode);
       }
-      if (outcome.kind !== 'work' || !outcome.ok || typeof outcome.value !== 'string' || !outcome.value) {
+      if (outcome.ok && outcome.value?.tooLarge) throwOversize('dom_snapshot', statusCode);
+      if (!outcome.ok || !outcome.value?.html) {
         return { acceptedHtml: null, domHtml: null };
       }
-      const domHtml = outcome.value;
+      const domHtml = outcome.value.html;
       if (statusCode === 200) {
         const validated = checkValidate(domHtml, options);
         const accepted = validated !== null
           ? validated
           : (!cfMitigated && !looksLikeChallengeHtml(domHtml) && !hasClientRedirectCue(domHtml) && !hasAsyncLoadingShell(domHtml));
-        if (accepted) {
-          const domBytes = Buffer.from(domHtml, 'utf8');
-          if (domBytes.byteLength > maxImageSize) {
-            throwOversize('dom_snapshot', statusCode);
-          }
-          return { acceptedHtml: domBytes, domHtml };
-        }
+        if (accepted) return { acceptedHtml: Buffer.from(domHtml, 'utf8'), domHtml };
       }
       return { acceptedHtml: null, domHtml };
     }
@@ -2273,7 +2353,7 @@ export function collectionEngines(readConfig, hooks = {}) {
       try {
         await callFlareV1(config.flare, { cmd: 'sessions.create', session: sessionId }, signal);
       } catch (error) {
-        if (!/already exists/iu.test(error?.flareMessage ?? error?.message ?? '')) throw error;
+        if (flareSessionFailures.get(error) !== 'exists') throw error;
       }
       flareSessions.set(sourceId, { flare: config.flare, sessionId, createdAt: Date.now(), ttlMs });
       return sessionId;
@@ -2324,7 +2404,7 @@ export function collectionEngines(readConfig, hooks = {}) {
           }
           return { solution, started, pageMs };
         } catch (error) {
-          if (attempt === 0 && sessionId && /session.*(?:not|does not|doesn't)\s+exist|invalid session/iu.test(error?.flareMessage ?? error?.message ?? '')) {
+          if (attempt === 0 && sessionId && flareSessionFailures.get(error) === 'missing') {
             flareSessions.delete(sourceId);
             continue;
           }
@@ -2487,31 +2567,21 @@ export function collectionEngines(readConfig, hooks = {}) {
             }
           : options;
 
-        let primaryResponse;
-        let primaryError;
         try {
-          primaryResponse = await runEngine(primary, id, config, url, primaryOptions);
-        } catch (error) {
-          if (outerSignal?.aborted) throw error;
-          primaryError = error;
-        }
-
-        if (primaryResponse) {
+          const primaryResponse = await runEngine(primary, id, config, url, primaryOptions);
           const inspected = await inspectBlockedResponse(primaryResponse, options);
           if (!inspected.blocked) return inspected.response;
           await inspected.response.body?.cancel();
+        } catch (error) {
+          if (outerSignal?.aborted) throw error;
         }
 
-        try {
-          const fallbackResponse = await runEngine(fallback, id, config, url, options);
-          const inspected = await inspectBlockedResponse(fallbackResponse, options);
-          if (!inspected.blocked && inspected.response.ok) {
-            stickyFallbacks.set(id, { engine: fallback, until: Date.now() + STICKY_FALLBACK_MS });
-          }
-          return inspected.response;
-        } catch (fallbackError) {
-          throw fallbackError ?? primaryError;
+        const fallbackResponse = await runEngine(fallback, id, config, url, options);
+        const inspected = await inspectBlockedResponse(fallbackResponse, options);
+        if (!inspected.blocked && inspected.response.ok) {
+          stickyFallbacks.set(id, { engine: fallback, until: Date.now() + STICKY_FALLBACK_MS });
         }
+        return inspected.response;
       };
     },
     timeout(id) {

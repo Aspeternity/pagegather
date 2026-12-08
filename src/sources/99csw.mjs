@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
 import { setTimeout as delay } from 'node:timers/promises';
-import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds } from '../collection-engines.mjs';
+import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
 
 const origin = 'https://www.99csw.com';
 const hosts = new Set(['www.99csw.com', '99csw.com', 'm.99csw.com']);
@@ -188,7 +188,7 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
     const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
     if (response.ok && (!extra?.binary || !cfMitigated)) return response;
     const limited = response.status === 429 || response.status === 503;
-    if (!extra?.binary && !cfMitigated && (response.status === 403 || limited) && looksLikeChallengeHtml(await response.text())) {
+    if (!extra?.binary && !cfMitigated && (response.status === 403 || limited) && looksLikeChallengeHtml(await readResponseText(response))) {
       throw challenge(response);
     }
     if (!response.bodyUsed) await response.body?.cancel();
@@ -202,8 +202,11 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
   async function readPage(url, parse, headers) {
     const response = await read(url, headers, { validate: html => Boolean(parse(html)) });
     let html;
-    try { html = await response.text(); }
-    catch (error) { throw new Error('九九藏书网的页面读取中断，请稍后重试。', { cause: error }); }
+    try { html = await readResponseText(response); }
+    catch (error) {
+      if (error instanceof EngineError) throw error;
+      throw new Error('九九藏书网的页面读取中断，请稍后重试。', { cause: error });
+    }
     try { return parse(html); }
     catch (error) {
       if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge' || looksLikeChallengeHtml(html)) {
