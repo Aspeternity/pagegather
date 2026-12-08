@@ -1,6 +1,7 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
 import { setTimeout as delay } from 'node:timers/promises';
+import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds } from '../collection-engines.mjs';
 
 const origin = 'https://www.99csw.com';
 const hosts = new Set(['www.99csw.com', '99csw.com', 'm.99csw.com']);
@@ -150,46 +151,66 @@ export function parseChapter(html, chapter) {
 export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () => 18000 } = {}) {
   let nextRequest = 0;
   let pauseUntil = 0;
-  let pauseMessage;
+  let pauseError;
+
+  function pause(error, retryAfter) {
+    pauseUntil = Date.now() + Math.min(120000, Math.max(15000, (retryAfter ?? 30) * 1000));
+    pauseError = error;
+    return error;
+  }
+
+  function challenge(response) {
+    const retryAfter = parseRetryAfterSeconds(response.headers.get('retry-after'));
+    return pause(new EngineError(unavailable, {
+      reason: 'access_challenge', httpStatus: response.status, retryAfter,
+    }), retryAfter);
+  }
+
   async function read(value, headers, extra) {
     const url = siteUrl(value);
     if (!url) throw new Error('九九藏书网返回了不受支持的链接。');
-    if (Date.now() < pauseUntil) throw new Error(pauseMessage);
+    if (Date.now() < pauseUntil) throw pauseError;
     const start = Math.max(Date.now(), nextRequest);
     nextRequest = start + requestGap;
     if (start > Date.now()) await delay(start - Date.now());
-    if (Date.now() < pauseUntil) throw new Error(pauseMessage);
+    if (Date.now() < pauseUntil) throw pauseError;
 
     let response;
     try {
       response = await fetcher(url.href, { ...extra, headers, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
     } catch (error) {
-      if (error?.code === 'ENGINE_ERROR') throw error;
+      if (error?.code === 'ENGINE_ERROR') {
+        if (error.reason === 'access_challenge') pause(error, error.retryAfter);
+        throw error;
+      }
       throw new Error('暂时无法访问九九藏书网，请稍后重试。', { cause: error });
     }
-    const blocked = response.headers.get('cf-mitigated') === 'challenge' || response.status === 403;
-    if (response.ok && !blocked) return response;
+    const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
+    if (response.ok && (!extra?.binary || !cfMitigated)) return response;
     const limited = response.status === 429 || response.status === 503;
-    let message = `九九藏书网返回 HTTP ${response.status}。`;
-    if (blocked) message = unavailable;
-    else if (limited) message = '九九藏书网暂时限制访问，请稍后重试。';
-    if (blocked || limited) {
-      const retryAfter = response.headers.get('retry-after');
-      const retryMs = /^\d+$/u.test(retryAfter ?? '') ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
-      pauseUntil = Date.now() + Math.min(120000, Math.max(15000, retryMs || 30000));
-      pauseMessage = message;
+    if (!extra?.binary && !cfMitigated && (response.status === 403 || limited) && looksLikeChallengeHtml(await response.text())) {
+      throw challenge(response);
     }
-    await response.body?.cancel();
-    throw new Error(message);
+    if (!response.bodyUsed) await response.body?.cancel();
+    if (cfMitigated) throw challenge(response);
+    if (limited) {
+      throw pause(new Error('九九藏书网暂时限制访问，请稍后重试。'), parseRetryAfterSeconds(response.headers.get('retry-after')));
+    }
+    throw new Error(`九九藏书网返回 HTTP ${response.status}。`);
   }
 
-  async function readPage(url, headers) {
-    const response = await read(url, headers);
+  async function readPage(url, parse, headers) {
+    const response = await read(url, headers, { validate: html => Boolean(parse(html)) });
     let html;
     try { html = await response.text(); }
     catch (error) { throw new Error('九九藏书网的页面读取中断，请稍后重试。', { cause: error }); }
-    if (/<title>\s*Just a moment(?:\.{3}|…)\s*<\/title>/iu.test(html)) throw new Error(unavailable);
-    return html;
+    try { return parse(html); }
+    catch (error) {
+      if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge' || looksLikeChallengeHtml(html)) {
+        throw challenge(response);
+      }
+      throw error;
+    }
   }
 
   return {
@@ -197,10 +218,10 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
     async search(query) {
       const url = new URL('/book/search.php', origin);
       url.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
-      return parseSearch(await readPage(url.href, { referer: `${origin}/index.php` }), url.href);
+      return readPage(url.href, html => parseSearch(html, url.href), { referer: `${origin}/index.php` });
     },
-    async catalog(ref) { return parseCatalog(await readPage(ref.url), ref); },
-    async chapter(chapter) { return parseChapter(await readPage(chapter.url), chapter); },
+    catalog: ref => readPage(ref.url, html => parseCatalog(html, ref)),
+    chapter: chapter => readPage(chapter.url, html => parseChapter(html, chapter)),
     image: (url) => read(url, undefined, { binary: true }),
   };
 }

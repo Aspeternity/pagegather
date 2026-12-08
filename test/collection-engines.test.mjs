@@ -11,15 +11,25 @@ import {
   collectionEngines,
   engineDefaults,
   normalizeSettings,
+  parseRetryAfterSeconds,
   resolveCdpWebSocketUrl,
+  sanitizeHeaderForLog,
+  sanitizeNavErrorForLog,
+  sanitizeUrlForLog,
   validateSettings,
 } from '../src/collection-engines.mjs';
 import { create99csw } from '../src/sources/99csw.mjs';
+import { createHetushu } from '../src/sources/hetushu.mjs';
 import { openLibrary } from '../src/library.mjs';
 
 async function serve(t, handler) {
   const server = createServer(handler);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const blockedBrowserPorts = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+  for (;;) {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    if (!blockedBrowserPorts.has(server.address().port)) break;
+    await new Promise(resolve => server.close(resolve));
+  }
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   return 'http://127.0.0.1:' + server.address().port;
 }
@@ -389,10 +399,134 @@ test('FlareSolverr disables direct cookie reuse automatically when direct reques
   await assert.rejects(broken99.search('测试'), /FlareSolverr 请求失败：无法连接/u);
 });
 
-test('CDP reads through remote Chromium, preserves raw HTML and cookies, blocks redirects and disconnects cleanly', { skip: !process.env.TEST_CHROMIUM }, async t => {
+test('diagnostics redact URL credentials, queries, fragments and browser call logs', () => {
+  assert.equal(sanitizeUrlForLog('https://user:pw@fixture.test/path?q=secret#fragment'), 'https://fixture.test/path?<redacted>');
+  assert.equal(sanitizeUrlForLog('//user:pw@fixture.test/path?q=secret#fragment'), '//fixture.test/path?<redacted>');
+  assert.equal(sanitizeUrlForLog('/path?q=secret#fragment'), '/path?<redacted>');
+  assert.equal(sanitizeHeaderForLog('text/html\r\n\tother'), 'text/html other');
+  assert.equal(sanitizeHeaderForLog('a'.repeat(120)).length, 80);
+  assert.equal(sanitizeNavErrorForLog('Failed https://user:pw@fixture.test/path?q=secret\nCall log:\nsecret'), 'Failed https://fixture.test/path?<redacted>');
+  assert.equal(sanitizeNavErrorForLog('Failed ws://fixture.test/devtools/browser/secret'), 'Failed ws:<redacted>');
+  assert.equal(parseRetryAfterSeconds('42'), 42);
+  assert.equal(parseRetryAfterSeconds('Tue, 08 Dec 2026 00:00:10 GMT', Date.UTC(2026, 11, 8)), 10);
+  assert.equal(parseRetryAfterSeconds('invalid'), null);
+});
+
+test('native fallback and FlareSolverr prioritize valid business HTML and classify terminal results', async t => {
+  const challenge = '<title>Just a moment...</title>';
+  const valid = '<div id="content">Chapter about window._cf_chl_opt</div>';
+  const headers = { 'content-type': 'text/html', 'cf-mitigated': 'Challenge', 'retry-after': '19' };
+  const validate = text => text.startsWith('<div id="content">');
+  const site = await serve(t, (_req, res) => res.writeHead(200, headers).end('\uFEFF' + valid));
+  let flareCalls = 0;
+  const flare = await serve(t, async (req, res) => {
+    flareCalls++;
+    const { url } = await readJson(req);
+    const path = new URL(url).pathname;
+    const solution = { url, status: 200, headers, response: '\uFEFF' + valid };
+    let data = { status: 'ok', solution, startTimestamp: 50, endTimestamp: 57 };
+    switch (path) {
+      case '/challenge': solution.response = challenge; break;
+      case '/missing': delete solution.status; break;
+      case '/invalid': solution.status = 101; break;
+      case '/invalid-body': delete solution.response; solution.headers = {}; break;
+      case '/http-503': solution.status = 503; solution.headers = {}; break;
+      case '/timeout': data = { status: 'error', message: 'Challenge timed out' }; break;
+    }
+    res.end(JSON.stringify(data));
+  });
+  const logs = [];
+  const config = {
+    ...engineDefaults, flare, flareSession: false, flareReuseCookies: false,
+    sources: { hetushu: 'native', '99csw': 'flare' }, fallbacks: { hetushu: 'flare' },
+  };
+  const engines = collectionEngines(() => config, { logger: { warn: line => logs.push(line), debug: line => logs.push(line) } });
+  t.after(() => engines.close());
+  const native = await engines.fetcher('hetushu')(site + '/native', { validate });
+  assert.equal(await native.text(), valid);
+  assert.equal(flareCalls, 0);
+  assert.deepEqual(engines.status().activeFallbacks, {});
+  const get = path => engines.fetcher('99csw')(site + path, { validate });
+  const solved = await get('/solved');
+  assert.equal(Buffer.from(await solved.arrayBuffer()).toString(), valid);
+  await assert.rejects(get('/challenge?token=flare-secret'), {
+    reason: 'access_challenge', httpStatus: 200, retryAfter: 19,
+  });
+  for (const path of ['/missing', '/invalid', '/invalid-body']) {
+    await assert.rejects(get(path), { reason: 'engine_response_error' });
+  }
+  assert.equal((await get('/http-503')).status, 503);
+  await assert.rejects(get('/timeout'), { reason: 'page_load_timeout' });
+  assert.ok(logs.some(line => /code=access_challenge.*page_ms=7/u.test(line)));
+  assert.doesNotMatch(logs.join('\n'), /flare-secret/u);
+});
+
+test('source validators preserve successful business pages and surface genuine access errors', async () => {
+  const hints = { 'cf-mitigated': 'Challenge', 'retry-after': '45' };
+  const unexpectedPage = '<title>服务错误</title>';
+  const challengePage = '<title>Just a moment...</title>';
+  for (const [createSource, emptySearch] of [
+    [create99csw, '<p>没有找到相关作品</p>'],
+    [createHetushu, '<p>没有找到作品</p>'],
+  ]) {
+    let body = emptySearch;
+    let headers = hints;
+    let calls = 0;
+    const source = createSource({ requestGap: 0, fetcher: async (_url, options) => {
+      calls++;
+      assert.equal(options.redirect, 'error');
+      assert.equal(options.validate(emptySearch), true);
+      assert.throws(() => options.validate(challengePage));
+      return new Response(body, { headers });
+    } });
+    assert.deepEqual(await source.search('样本'), []);
+    headers = {};
+    body = unexpectedPage;
+    await assert.rejects(source.search('样本'), /搜索/u);
+    body = challengePage;
+    headers = hints;
+    await assert.rejects(source.search('样本'), { reason: 'access_challenge', httpStatus: 200, retryAfter: 45 });
+    if (source.id === '99csw') {
+      await assert.rejects(source.search('样本'), { reason: 'access_challenge' });
+      assert.equal(calls, 3);
+    }
+  }
+
+  const denied = create99csw({ requestGap: 0, fetcher: async () => new Response('Forbidden', { status: 403 }) });
+  await assert.rejects(denied.search('样本'), /HTTP 403/u);
+  const upstream = new EngineError('浏览器验证超时', { reason: 'access_challenge', httpStatus: 403, retryAfter: 42 });
+  let calls = 0;
+  const paused = create99csw({ requestGap: 0, fetcher: async () => { calls++; throw upstream; } });
+  await assert.rejects(paused.search('样本'), error => error === upstream);
+  await assert.rejects(paused.search('样本'), error => error === upstream);
+  assert.equal(calls, 1);
+});
+
+test('Hetushu validates substep chapter HTML and fetches its original token as a subresource', async () => {
+  const source = createHetushu({
+    requestGap: 0,
+    fetcher: async (url, { validate, headers }) => {
+      if (url.endsWith('/r1.json')) {
+        assert.equal(validate, undefined);
+        assert.equal(headers['x-requested-with'], 'XMLHttpRequest');
+        return new Response(null, { status: 204, headers: { token: Buffer.from('0').toString('base64') } });
+      }
+      const chapter = '<body data-randomtype="substep" data-doctype="json"><div id="content"><h2>第一章</h2><div>正文</div></div></body>';
+      assert.equal(validate(chapter), true);
+      assert.throws(() => validate(chapter.replace('json', 'csv')), /顺序格式/u);
+      assert.throws(() => validate(chapter.replace('第一章', '第二章')), /标题/u);
+      return new Response(chapter);
+    },
+  });
+  const chapter = await source.chapter({ title: '第一章', key: '1', url: 'https://www.hetushu.com/book/1/1.html' });
+  assert.equal(chapter.content, '<p>正文</p>');
+});
+
+test('CDP reads raw HTML and cookies through real Chromium and cleans up the remote context', { skip: !process.env.TEST_CHROMIUM }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'pagegather-cdp-'));
   const remote = await chromium.launchPersistentContext(dir, {
-    executablePath: process.env.TEST_CHROMIUM, headless: true, args: ['--remote-debugging-port=0'],
+    executablePath: process.env.TEST_CHROMIUM, headless: true, viewport: null,
+    args: ['--remote-debugging-port=0', '--window-size=1920,1080'],
   });
   t.after(async () => { await remote.close(); await rm(dir, { recursive: true, force: true, maxRetries: 3 }); });
   const [port] = (await readFile(join(dir, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/u);
@@ -402,25 +536,112 @@ test('CDP reads through remote Chromium, preserves raw HTML and cookies, blocks 
     discoveries++;
     res.end(await (await fetch('http://127.0.0.1:' + port + '/json/version')).text());
   });
-  let redirected = false;
+  const cdpAddress = 'http://127.0.0.1:' + port;
+  const listPages = async () => (await (await fetch(cdpAddress + '/json/list')).json())
+    .filter(target => target.type === 'page').map(target => target.id).sort();
+  const baselinePages = await listPages();
+  let forbiddenHits = 0;
+  const foreign = await serve(t, (_req, res) => { forbiddenHits++; res.end('foreign'); });
+  let styleHits = 0;
+  let frameHits = 0;
+  let slowStarted;
+  let viewport;
   let lastNavMode = '';
-  const site = await serve(t, (req, res) => {
-    if (req.url === '/redirect') {
-      res.writeHead(302, { location: '/forbidden' }).end();
-    } else if (req.url === '/forbidden') {
-      redirected = true;
-      res.end();
-    } else if (req.url === '/mutated') {
+  const validPage = '<!doctype html><div id="content">正文 window._cf_chl_opt</div>';
+  const html = (res, body, status = 200, headers = {}) =>
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', ...headers }).end(body);
+  const redirect = (res, location, status = 307, headers = {}, body = '') =>
+    res.writeHead(status, { location, ...headers }).end(body);
+  const site = await serve(t, async (req, res) => {
+    const path = new URL(req.url, 'http://fixture.test').pathname;
+    if (path === '/mutated') {
       lastNavMode = req.headers['sec-fetch-mode'] ?? '';
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'session_ok=1; Path=/' })
         .end('<div id="x">RAW</div><script>document.getElementById("x").textContent="MUTATED"</script>');
-    } else if (req.url === '/order') {
+    } else if (path === '/order') {
       res.writeHead(204, { token: 'order-token', 'x-cookie': req.headers.cookie ?? '' }).end();
-    } else if (req.url === '/image') {
+    } else if (path === '/image') {
       res.writeHead(200, { 'x-cookie': req.headers.cookie ?? '' }).end(Buffer.from([0, 255, 1]));
-    } else if (req.url === '/blocked-native') {
+    } else if (path === '/blocked-native') {
       if ((req.headers['sec-fetch-mode'] ?? '') === 'navigate') res.end('cdp-allowed');
       else res.writeHead(403, { 'cf-mitigated': 'challenge' }).end('blocked');
+    } else if (path === '/valid' || path === '/slow-target') {
+      if (path === '/slow-target') await new Promise(resolve => setTimeout(resolve, 750));
+      html(res, validPage, 200, { 'cf-mitigated': 'Challenge' });
+    } else if (path === '/redirect') {
+      redirect(res, '/valid');
+    } else if (path === '/redirect-text') {
+      redirect(res, '/redirect', 307, { 'content-type': 'text/plain' }, 'redirecting');
+    } else if (path === '/redirect-cookie') {
+      if (req.headers.cookie?.includes('redirected=1')) html(res, validPage);
+      else redirect(res, '/redirect-cookie', 307, { 'set-cookie': 'redirected=1; Path=/redirect-cookie' });
+    } else if (path === '/recover') {
+      redirect(res, '/challenge-then-redirect');
+    } else if (path === '/challenge-then-redirect' || path === '/delayed-redirect') {
+      const delay = path === '/delayed-redirect' ? 3700 : 200;
+      html(res, `<title>Just a moment...</title><script>setTimeout(() => location.replace('/slow-redirect'), ${delay})</script>`,
+        403, { 'cf-mitigated': 'challenge' });
+    } else if (path === '/slow-redirect' || path === '/submit') {
+      if (path === '/submit') assert.equal(req.method, 'POST');
+      redirect(res, '/slow-target');
+    } else if (path === '/waiting-redirect') {
+      html(res, '<script>location.replace("/waiting-hop")</script>');
+    } else if (path === '/waiting-hop') {
+      redirect(res, '/waiting-target');
+    } else if (path === '/waiting-target') {
+      // Keep the redirect in flight until the client's own signal times out.
+      return;
+    } else if (path === '/inline') {
+      html(res, '<script>location.assign("/slow-redirect")</script>');
+    } else if (path === '/external') {
+      html(res, '<script src="/navigate.js"></script>');
+    } else if (path === '/navigate.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' }).end('location.replace("/slow-redirect")');
+    } else if (path === '/post') {
+      html(res, '<form method="post" action="/submit"></form><script>document.forms[0].submit()</script>');
+    } else if (path === '/meta') {
+      html(res, '<meta http-equiv="refresh" content="0; url=/valid">');
+    } else if (path === '/dom') {
+      html(res, '<div>努力加载中…</div><script>setTimeout(() => document.body.innerHTML = "<div id=content>正文</div>", 900)</script>');
+    } else if (path === '/framed') {
+      html(res, '<iframe src="/frame-redirect"></iframe><iframe src="/frame-foreign"></iframe>'
+        + '<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/foreign-style.css">'
+        + '<script>window.open("/popup"); addEventListener("load", async () => {'
+        + 'await fetch("/viewport?w=" + innerWidth); document.body.dataset.ready = "yes"; })</script>'
+        + '<div id="content">正文</div>');
+    } else if (path === '/frame-redirect') {
+      redirect(res, '/frame', 302);
+    } else if (path === '/frame') {
+      frameHits++;
+      html(res, '<p>Child frame</p>');
+    } else if (path === '/style.css') {
+      styleHits++;
+      res.writeHead(200, { 'content-type': 'text/css' }).end('body { color: #555 }');
+    } else if (path === '/viewport') {
+      viewport = Number(new URL(req.url, 'http://fixture.test').searchParams.get('w'));
+      res.end();
+    } else if (['/frame-foreign', '/foreign-style.css', '/foreign-302', '/foreign-307'].includes(path)) {
+      redirect(res, foreign + '/target?private=location-secret', path === '/foreign-307' ? 307 : 302);
+    } else if (path === '/foreign-js') {
+      html(res, `<script>location.replace("${foreign}/target?private=location-secret")</script>`);
+    } else if (path === '/to-challenge') {
+      redirect(res, '/permanent-challenge');
+    } else if (path === '/permanent-challenge') {
+      html(res, '<title>Just a moment...</title><script>void 0</script>', 403,
+        { 'cf-mitigated': 'challenge', 'retry-after': '42' });
+    } else if (path === '/loop') {
+      redirect(res, '/loop?private=loop-secret');
+    } else if (path === '/client-loop') {
+      html(res, '<script>location.replace("/loop")</script>');
+    } else if (path === '/terminal-307') {
+      res.writeHead(307).end();
+    } else if (/^\/http-\d{3}$/u.test(path)) {
+      html(res, '<title>站点出错</title>', Number(path.slice(6)));
+    } else if (path === '/hang' || path === '/oversize') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.write('<!doctype html><body>');
+      slowStarted?.();
+      if (path === '/oversize') res.write(Buffer.alloc(11 * 1024 * 1024, 65));
     } else {
       res.end(`${req.headers.referer ?? 'no referrer'}|${req.headers.cookie ?? ''}`);
     }
@@ -433,7 +654,8 @@ test('CDP reads through remote Chromium, preserves raw HTML and cookies, blocks 
     sources: { hetushu: 'cdp', '99csw': 'native' },
     fallbacks: { '99csw': 'cdp' },
   };
-  const engines = collectionEngines(() => config);
+  const logs = [];
+  const engines = collectionEngines(() => config, { logger: { warn: line => logs.push(line), debug: line => logs.push(line) } });
   t.after(() => engines.close());
   const get = (path, extra = {}) => engines.fetcher('hetushu')(site + path, {
     headers: { referer: site + '/book', ...extra.headers },
@@ -451,26 +673,91 @@ test('CDP reads through remote Chromium, preserves raw HTML and cookies, blocks 
   assert.match(await mutated.text(), /RAW/u);
 
   // Subsequent navigation, 204 XHR, and binary image reuse the context cookie cleanly
-  const [html, token, image] = await Promise.all([
+  const [chapter, token, image] = await Promise.all([
     get('/chapter'),
     get('/order', { headers: { 'x-requested-with': 'XMLHttpRequest' } }),
     get('/image'),
   ]);
-  assert.equal(await html.text(), `${site}/book|session_ok=1`);
+  assert.equal(await chapter.text(), `${site}/book|session_ok=1`);
   assert.equal(token.status, 204);
   assert.equal(token.headers.get('token'), 'order-token');
   assert.match(token.headers.get('x-cookie') ?? '', /session_ok=1/u);
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from([0, 255, 1]));
   assert.match(image.headers.get('x-cookie') ?? '', /session_ok=1/u);
 
-  // Redirect is blocked before /forbidden is ever contacted
-  await assert.rejects(get('/redirect'));
-  assert.equal(redirected, false);
-
   // Auto-fallback from blocked native fetch to CDP succeeds
   const fallbackRes = await engines.fetcher('99csw')(site + '/blocked-native', { redirect: 'error', signal: AbortSignal.timeout(10000) });
   assert.equal(await fallbackRes.text(), 'cdp-allowed');
   assert.equal(engines.status().activeFallbacks['99csw']?.engine, 'cdp');
+
+  const validate = text => text.includes('id="content"') && text.includes('正文');
+  await t.test('follows same-origin HTTP, client and POST redirects to validated raw HTML', async () => {
+    for (const path of ['/redirect', '/redirect-text', '/redirect-cookie', '/recover', '/inline', '/external', '/post', '/meta', '/delayed-redirect']) {
+      const response = await get(path, { validate });
+      assert.equal(response.status, 200, path);
+      assert.equal(await response.text(), validPage, path);
+    }
+    assert.equal(await (await get('/valid', { validate })).text(), validPage);
+  });
+
+  await t.test('accepts asynchronous DOM and isolates child frames and popups from concurrent pages', async () => {
+    const [dom, framed] = await Promise.all([get('/dom', { validate }), get('/framed', {
+      validate: text => validate(text) && text.includes('data-ready="yes"'),
+    })]);
+    assert.ok(validate(await dom.text()));
+    assert.ok(validate(await framed.text()));
+    assert.equal(styleHits, 1);
+    assert.equal(frameHits, 1);
+    assert.equal(viewport, await remote.pages()[0].evaluate(() => innerWidth));
+    assert.equal(forbiddenHits, 0);
+    assert.deepEqual(await listPages(), baselinePages);
+  });
+
+  await t.test('classifies terminal responses, blocked redirects and redirect loops', async () => {
+    for (const status of [307, 404, 429, 500, 503, 200]) {
+      const response = await get(status === 307 ? '/terminal-307' : '/http-' + status, {
+        validate, signal: AbortSignal.timeout(2000),
+      });
+      assert.equal(response.status, status);
+    }
+    for (const path of ['/foreign-302', '/foreign-307', '/foreign-js']) {
+      await assert.rejects(get(path, { validate }), { reason: 'redirect_blocked' });
+    }
+    assert.equal(forbiddenHits, 0);
+    for (const path of ['/loop', '/client-loop']) {
+      await assert.rejects(get(path, { validate, signal: AbortSignal.timeout(3000) }), {
+        reason: 'redirect_loop', httpStatus: 307,
+      });
+    }
+    await assert.rejects(get('/to-challenge', { validate, signal: AbortSignal.timeout(1200) }), {
+      reason: 'access_challenge', httpStatus: 403, retryAfter: 42,
+    });
+    const log = logs.find(line => line.includes('code=access_challenge'));
+    assert.match(log, /status_trail=.*307.*403/u);
+    for (const field of ['final_url', 'content_type', 'nav_failure', 'stage', 'duration_ms', 'connect_ms', 'page_ms', 'location']) {
+      assert.ok(log.includes(` ${field}=`), field);
+    }
+    assert.doesNotMatch(logs.join('\n'), /location-secret|loop-secret|Call log:/u);
+  });
+
+  await t.test('releases the only slot after oversized streams, timeouts and caller cancellation', async () => {
+    config.concurrency = 1;
+    await assert.rejects(get('/oversize', { signal: AbortSignal.timeout(3000) }), { reason: 'response_too_large' });
+    await assert.rejects(get('/hang', { signal: AbortSignal.timeout(900) }), { reason: 'page_load_timeout' });
+    await assert.rejects(get('/hang', { binary: true, signal: AbortSignal.timeout(900) }), { reason: 'page_load_timeout' });
+    await assert.rejects(get('/waiting-redirect', { validate, signal: AbortSignal.timeout(900) }), {
+      reason: 'page_load_timeout', httpStatus: 307,
+    });
+    const controller = new AbortController();
+    const started = new Promise(resolve => { slowStarted = resolve; });
+    const cancelled = get('/hang', { signal: controller.signal });
+    const cancellation = assert.rejects(cancelled, { name: 'AbortError' });
+    await started;
+    controller.abort();
+    await cancellation;
+    assert.equal(await (await get('/valid', { validate })).text(), validPage);
+    assert.deepEqual(await listPages(), baselinePages);
+  });
 
   // Pooled context reused single discovery across all collection calls (+1 for testCdp)
   assert.equal(discoveries, 2);
