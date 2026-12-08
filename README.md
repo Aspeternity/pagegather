@@ -4,9 +4,16 @@
 
 ## 本地部署
 
-在项目目录运行 `docker compose up -d --build --wait`，然后打开 `http://localhost:8787`。默认只绑定本机回环地址，面向单用户自托管。`EBOOK_PORT` 可配置宿主机端口。使用 NAS 或其他机器访问时，在受控网络中配置 `EBOOK_BIND`，对外访问可由反向代理提供身份验证。
+推荐使用 GHCR 的稳定镜像。在 `compose.yaml` 同目录的 `.env` 文件中设置 `EBOOK_IMAGE=ghcr.io/aspeternity/pagegather:latest`。安装和升级使用相同的命令，无需修改 Compose。
 
-如果使用 GitHub 发布的版本镜像，将 `EBOOK_IMAGE` 设为带版本标签的 GHCR 镜像名，再运行 `docker compose pull app` 和 `docker compose up -d --no-build --wait`。私有镜像需要对 GHCR 登录。开发和正式部署可使用不同的 Compose 项目名和端口。
+```sh
+docker compose pull app
+docker compose up -d --no-build --wait
+```
+
+需要固定版本时，将 `EBOOK_IMAGE` 设为 `ghcr.io/aspeternity/pagegather:v0.2.1`。需要固定到具体镜像时，使用 `ghcr.io/aspeternity/pagegather@sha256:<digest>`，从对应的 GitHub Release 复制实际 Digest。私有镜像需要先登录 GHCR。开发时可在项目目录运行 `docker compose up -d --build --wait` 从源码构建。
+
+启动后打开 `http://localhost:8787`。默认只绑定本机回环地址，面向单用户自托管。`EBOOK_PORT` 可配置宿主机端口。使用 NAS 或其他机器访问时，在受控网络中配置 `EBOOK_BIND`，对外访问可由反向代理提供身份验证。开发和正式部署可使用不同的 Compose 项目名和端口。
 
 Compose 使用 `library` 命名卷保存 `/data`。SQLite 保存书稿、目录、任务和阅读位置，`assets/` 保存封面与插图，`exports/` 保存可重建的导出文件。备份前可以停止应用，然后备份卷内数据库和图片。恢复时把两者一并放回卷，再启动服务。
 
@@ -41,6 +48,6 @@ Compose 使用 `library` 命名卷保存 `/data`。SQLite 保存书稿、目录�
 
 ## 开发与发布
 
-开发使用 Node.js 24，`npm ci` 后运行 `npm test`。GitHub Actions 在主分支提交和 PR 上检查测试与 Docker 构建，推送 `v*` 标签时发布版本镜像到 GHCR。
+开发使用 Node.js 24，`npm ci` 后运行 `npm test`。GitHub Actions 在主分支提交和 PR 上检查测试与 Docker 构建。推送 `vX.Y.Z` 标签时，在通过测试后发布版本镜像，并按版本顺序推进 `latest`。两个标签使用同一镜像 Digest，发布任务会实际拉取验证。`vX.Y.Z-rc.1` 等预发布标签只发布各自的镜像标签。补发旧版本或重跑发布任务会保留较新的 `latest`。
 
 编辑与格式转换在同一份 SQLite 书稿上运行。导出按书稿版本、格式和本次排版参数缓存，保存编辑后会生成新版文件。

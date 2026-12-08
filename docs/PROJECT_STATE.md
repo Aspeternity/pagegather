@@ -15,6 +15,12 @@
 - 在 `ac2a53e` 复现了搜索 URL 下普通首页、推荐书单、无关空提示和空推荐列表被当成有效搜索响应的问题。搜索结果必须有实机观察到的站点结果标题和紧随其后的结果列表，只有明确的零计数才返回空结果。
 - 当前响应的 `cf-mitigated: challenge` 优先于源码或渲染正文的业务校验。原生回退、FlareSolverr 与真实 CDP 均有对照用例，两个书源的直接读路径也遵守同一判据。[Cloudflare 响应头说明](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
 
+### v0.2.1 镜像发布准备
+
+- 版本标签推送通过 CI 后发布到 GHCR。正式版本从同一个镜像 Digest 更新版本标签和 `latest`，预发布只发布版本标签。串行发布并比较当前镜像的正式版本，防止旧版补发或工作流重跑回退 `latest`。
+- README 默认使用 `ghcr.io/aspeternity/pagegather:latest` 部署，保留版本和 Digest 固定方式。正式发布的工作流会实际拉取两个标签并核对 Digest，生产仓库的验证待 `v0.2.1` 发布时执行。
+- 15 项受控用例通过，覆盖预发布、补发、重跑、部分发布恢复及异常响应。使用真实 Docker 和隔离仓库完成 6 组推送与拉取演练，确认正式版本的两个标签 Digest 一致，并验证预发布、旧版补发和重跑对 `latest` 的影响。
+
 ## v0.2.0 · 2026-12-08
 
 - 正式集成 PR #2 以 Merge Commit `0dfed7a` 合入 `main`，保留独立复审通过的 `a0a2c5f` 及其完整开发历史。合并文件树与 CI 测试的文件树一致。[集成 PR](https://github.com/Aspeternity/pagegather/pull/2)
