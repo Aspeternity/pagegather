@@ -5,6 +5,8 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createHetushu } from './sources/hetushu.mjs';
+import { create99csw } from './sources/99csw.mjs';
+import { EngineError, collectionEngines, normalizeSettings, serviceAddress, validateSettings } from './collection-engines.mjs';
 import { assetName, storeAsset } from './assets.mjs';
 import { createImporter, openLibrary } from './library.mjs';
 import { createEpub } from './epub.mjs';
@@ -16,8 +18,10 @@ const data = resolve(process.env.DATA_DIR ?? 'data');
 const exportsDir = join(data, 'exports');
 mkdirSync(exportsDir, { recursive: true });
 const library = openLibrary(data);
-const source = createHetushu();
-const sources = new Map([[source.id, source]]);
+let engineConfig = normalizeSettings(library.engineSettings());
+const engines = collectionEngines(() => engineConfig);
+const transport = id => ({ fetcher: engines.fetcher(id), timeout: () => engines.timeout(id) });
+const sources = new Map([createHetushu(transport('hetushu')), create99csw(transport('99csw'))].map(source => [source.id, source]));
 const importer = createImporter(library, sources);
 library.recover();
 const startImport = () => void importer.kick().catch((error) => console.error('Import worker:', error.message));
@@ -28,7 +32,7 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Referrer-Policy', 'no-referrer');
-  res.set('Content-Security-Policy', "default-src 'self'; img-src 'self' https://www.hetushu.com; style-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  res.set('Content-Security-Policy', "default-src 'self'; img-src 'self' https://www.hetushu.com https://www.99csw.com https://99csw.com https://m.99csw.com; style-src 'self'; frame-ancestors 'none'; base-uri 'none'");
   const origin = req.get('Origin');
   const host = req.get('Host');
   if (origin && ['POST', 'PUT','DELETE'].includes(req.method) && ![`http://${host}`, `https://${host}`].includes(origin)) return res.status(403).json({ error: '请求来源不匹配。' });
@@ -42,6 +46,36 @@ const name = (value, max) => typeof value === 'string' && value.trim().length <=
 const upload = (limit) => express.raw({ type: 'application/octet-stream', limit });
 const pendingExports = new Map();
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
+app.get('/api/engines', (_req, res) => res.json({ ...engineConfig, runtime: engines.status() }));
+app.put('/api/engines', async (req, res) => {
+  let next;
+  try { next = validateSettings(req.body, [...sources.keys()]); }
+  catch (error) { return fail(res, 400, error.message); }
+  library.saveEngineSettings(next);
+  engineConfig = next;
+  await engines.reset();
+  res.json({ ...next, runtime: engines.status() });
+});
+app.post('/api/engines/:engine/test', async (req, res) => {
+  const { engine } = req.params;
+  if (!['cdp', 'flare'].includes(engine)) return fail(res, 404, '服务不存在。');
+  let config;
+  try {
+    const address = serviceAddress(req.body?.[engine], engine);
+    if (!address) throw new Error('请填写服务地址。');
+    config = validateSettings({ ...engineConfig, ...req.body, sources: {}, fallbacks: {}, [engine]: address }, []);
+  } catch (error) { return fail(res, 400, error.message); }
+  const started = Date.now();
+  try {
+    const info = engine === 'cdp' ? await engines.testCdp(config) : await engines.testFlare(config);
+    res.json({ ...info, elapsedMs: Date.now() - started });
+  } catch (error) {
+    const fallbackMessage = engine === 'cdp'
+      ? 'CDP 连接测试失败，请检查服务地址、浏览器状态和超时设置。'
+      : '未能读取 FlareSolverr 状态，请检查服务地址及网络。';
+    return fail(res, 502, error instanceof EngineError ? error.message : fallbackMessage);
+  }
+});
 app.get('/api/sources', (_req, res) => res.json([...sources.values()].map(({ id, name }) => ({ id, name }))));
 app.get('/api/search', async (req, res) => {
   const query = typeof req.query.q === 'string' && req.query.q.trim();
@@ -223,4 +257,13 @@ app.use((error, _req, res, next) => {
 });
 
 const port = Number(process.env.PORT ?? 8787);
-app.listen(port, '0.0.0.0', () => console.log(`Book library listening on ${port}`));
+const server = app.listen(port, '0.0.0.0', () => console.log(`Book library listening on ${port}`));
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    server.close();
+    void engines.close().finally(() => {
+      library.close();
+      process.exit(0);
+    });
+  });
+}

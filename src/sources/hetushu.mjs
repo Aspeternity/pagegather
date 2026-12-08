@@ -123,7 +123,7 @@ export function parseChapter(html, chapter, token) {
   return { content, images };
 }
 
-export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
+export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () => 18000 } = {}) {
   let nextRequest = 0;
   let pauseUntil = 0;
   async function read(url, options = {}) {
@@ -132,7 +132,7 @@ export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
     nextRequest = start + requestGap;
     await delay(Math.max(start - Date.now(), 0));
     if (pauseUntil > Date.now()) await delay(pauseUntil - Date.now());
-    const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(18000) });
+    const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
     if (response.ok) return response;
     if (response.status === 429 || response.status === 503) {
       const retry = Number(response.headers.get('retry-after')) || 15;
@@ -172,6 +172,6 @@ export function createHetushu({ requestGap = 190, fetcher = fetch } = {}) {
       }
       return parseChapter(html, chapter, token);
     },
-    image: read,
+    image: (url) => read(url, { binary: true }),
   };
 }

@@ -53,6 +53,19 @@ label input, label select { width: 100%; }
 .icon { width: 19px; height: 19px; flex: none; vertical-align: middle; }
 .icon-button { width: 42px; padding: 0; border: 0; background: transparent; }
 [hidden] { display: none !important; }
+.engine-form,.engine-panel,.engine-sources { display: grid; gap: 1rem; }
+.engine-panel { padding: clamp(16px, 3vw, 28px); }
+.engine-panel h2 { font-size: 1.22rem; }
+.engine-source { display: grid; gap: .75rem; padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+.engine-source-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+.engine-source-head strong { font-size: .98rem; color: var(--ink); }
+.engine-badge { font-size: .78rem; padding: 2px 8px; border-radius: 999px; color: var(--deep); background: var(--tint); }
+.engine-fields { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit,minmax(min(170px,100%),1fr)); }
+.engine-toggles { display: flex; align-items: center; gap: 1rem 1.4rem; flex-wrap: wrap; }
+.engine-toggle,.engine-test { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
+.engine-toggle input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--wine); }
+.engine-test output { font-size: .9rem; color: var(--muted); overflow-wrap: anywhere; }
+.engine-test output.warning-text { color: #934825; }
 .muted,.byline,.minor,.chosen-book p,.chosen-book small { color: var(--muted); }
 .minor,.byline { font-size: .87rem; }
 .skip { position: fixed; left: 8px; top: -5rem; z-index: 20; padding: .5rem; background: white; }

@@ -3,6 +3,7 @@ import { api, author, bookLink, chapterLink, cover, empty, escape, icon, label, 
 import { showEditor } from './editor.js';
 import { showLibrary } from './shelf.js';
 import { showExports } from './exports.js';
+import { showEngines } from './engines.js';
 
 const main = document.querySelector('#main');
 const search = { query:'', source:'', results:null };
@@ -151,7 +152,7 @@ async function route() {
     if (!current()) return;
   }
   const [view, id, chapter] = (location.hash.slice(1) || 'library').split('/');
-  const section = ['exports','search'].includes(view) ? view : 'library';
+  const section = ['exports','search','engines'].includes(view) ? view : 'library';
   const opts = {main, current, markSaved, later(job) {
     if (!current()) return;
     clearTimeout(refreshTimer);
@@ -161,11 +162,12 @@ async function route() {
     if (link.hash === `#${section}`) link.setAttribute('aria-current','page'); else link.removeAttribute('aria-current');
   });
   document.body.classList.toggle('is-reading',view === 'read');
-  document.title = `${({search:'搜书', exports:'导出书籍', edit:'编辑书稿'})[view] || '我的书架'} · 拾页`;
+  document.title = `${({search:'搜书', engines:'采集引擎', exports:'导出书籍', edit:'编辑书稿'})[view] || '我的书架'} · 拾页`;
   main.innerHTML = notice('正在加载…');
   scrollTo(0,0);
   try {
     if (view === 'search') showSearch(opts);
+    else if (view === 'engines') await showEngines(opts);
     else if (view === 'exports') await showExports(opts,id);
     else if (view === 'book' && /^\d+$/u.test(id)) await showBook(opts,id);
     else if (view === 'read' && /^\d+$/u.test(id) && /^\d+$/u.test(chapter)) {

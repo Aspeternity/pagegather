@@ -17,6 +17,7 @@ export function openLibrary(directory) {
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS collection_settings (id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS books (
       id INTEGER PRIMARY KEY, uuid TEXT NOT NULL, source TEXT NOT NULL, source_key TEXT NOT NULL,
       url TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, cover_url TEXT, cover TEXT,
@@ -111,6 +112,8 @@ export function openLibrary(directory) {
 
   return {
     assets, book, chapterRows, revision,
+    engineSettings: () => JSON.parse(db.prepare('SELECT config FROM collection_settings WHERE id=1').get()?.config ?? 'null'),
+    saveEngineSettings: (config) => db.prepare('INSERT INTO collection_settings VALUES (1,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config').run(JSON.stringify(config)),
     readerState: (id) => db.prepare('SELECT revision,status,reading_chapter,reading_position,reading_anchor FROM books WHERE id=?').get(id),
     close: () => db.close(),
     list: () => db.prepare(`SELECT b.*, c.title AS bookmark_title, c.position AS bookmark_position

@@ -1,4 +1,5 @@
 const paths = {
+  settings: '<path d="M3 6h7m4 0h7M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>',
   library: '<path d="M3 4h4v16H3zm6 0h4v16H9zm5.8 1.4 3.7-.9 3.6 14.7-3.7.9z"/>',
   book: '<path d="M12 6c-3-2-6-2-10-2v14c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2zm0 0v14"/>',
   compass: '<circle cx="12" cy="12" r="9"/><path d="m16 8-2.7 5.3L8 16l2.7-5.3z"/>',
