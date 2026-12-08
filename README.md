@@ -11,7 +11,7 @@ docker compose pull app
 docker compose up -d --no-build --wait
 ```
 
-需要固定版本时，将 `EBOOK_IMAGE` 设为 `ghcr.io/aspeternity/pagegather:v0.2.1`。需要固定到具体镜像时，使用 `ghcr.io/aspeternity/pagegather@sha256:<digest>`，从对应的 GitHub Release 复制实际 Digest。私有镜像需要先登录 GHCR。开发时可在项目目录运行 `docker compose up -d --build --wait` 从源码构建。
+需要固定版本时，将 `EBOOK_IMAGE` 设为 `ghcr.io/aspeternity/pagegather:v0.3.0`。需要固定到具体镜像时，使用 `ghcr.io/aspeternity/pagegather@sha256:<digest>`，从对应的 GitHub Release 复制实际 Digest。私有镜像需要先登录 GHCR。开发时可在项目目录运行 `docker compose up -d --build --wait` 从源码构建。
 
 启动后打开 `http://localhost:8787`。默认只绑定本机回环地址，面向单用户自托管。`EBOOK_PORT` 可配置宿主机端口。使用 NAS 或其他机器访问时，在受控网络中配置 `EBOOK_BIND`，对外访问可由反向代理提供身份验证。开发和正式部署可使用不同的 Compose 项目名和端口。
 
@@ -42,7 +42,11 @@ Compose 使用 `library` 命名卷保存 `/data`。SQLite 保存书稿、目录�
 
 「搜书」支持和图书与九九藏书网。也可以从「导入书籍 → 目录链接」粘贴九九藏书网的桌面版或手机版图书目录链接。九九藏书网由拾页服务器访问。内网部署可以直接通过现有网络出口访问书源。
 
+搜索结果按书源显示已加载数量，书源提供总数时会一并显示。九九藏书网有后续页时，点对应书源的「加载更多」继续浏览。新结果按原顺序去重追加，翻页失败时可以保留当前列表并重试。
+
 `src/sources/hetushu.mjs` 是适配器示例。适配器提供来源 ID、名称、搜索、链接识别、目录、章节和图片获取。目录返回稳定的站内书籍及章节 ID、顺序、分卷和来源链接。章内容用受控 HTML，图片在入库前换成本地引用。适配器处理站点的超时、请求节奏、页面结构和段落顺序。
+
+支持分页的适配器可实现 `searchPage(query, continuation, { signal })`，返回 `books`、`totalCount` 和可选的 `nextPage`。单页书源使用 `search(query, { signal })`。将 `signal` 传给采集调用后，客户端断开时可取消搜索。
 
 新增站点时先用短小的测试样本验证搜索、目录、章节和异常页面，再将适配器加入 `src/server.mjs` 的数据源注册表。测试夹具可用自行编写的文本。
 

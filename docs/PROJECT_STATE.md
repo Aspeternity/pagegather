@@ -1,11 +1,16 @@
 # 拾页项目状态
 
-## 完整搜索分页 · 待审查
+## v0.3.0 · 2026-12-09
+
+- 完整搜索分页和专项复核修复通过 PR #5 以 Merge Commit `aba4e65` 集成。合并文件树与最终审查 CI 一致，92 项通过、零失败、零跳过，包含真实 Chromium CDP、前端回归及 Docker 构建。[集成 PR](https://github.com/Aspeternity/pagegather/pull/5) · [审查 CI](https://github.com/Aspeternity/pagegather/actions/runs/48123623378)
+- 应用和锁文件版本更新为 `0.3.0`。[CHANGELOG](../CHANGELOG.md) 记录用户可见变更。[GitHub Release](https://github.com/Aspeternity/pagegather/releases/tag/v0.3.0) 记录 `ghcr.io/aspeternity/pagegather:v0.3.0` 与 `ghcr.io/aspeternity/pagegather:latest` 的 Digest 和发布验证。
+
+### 完整搜索分页
 
 - 分页书源实现 `searchPage(query, continuation, { signal })`，返回 `books`、`totalCount` 和可选的 `nextPage`。既有 `search(query, { signal })` 书源继续返回一页。未知的站点总数显示为已加载数量。
-- `/api/search` 为每个书源返回 `totalCount`、`pageResultCount`、`nextCursor`、`hasMore`。翻页需要原关键词、书源和游标。游标经过认证加密，绑定到书源和关键词，重启服务后重新搜索即可获取新游标。
+- `/api/search` 为每个书源返回 `totalCount`、`pageResultCount`、`pageId`、`nextPageId`、`nextCursor` 和 `hasMore`。翻页需要原关键词、书源和游标。游标经过认证加密，绑定到书源和关键词，重启服务后重新搜索即可获取新游标。
 - 2026-12-09 通过真实 CloakBrowser 核对「盗墓笔记」。首搜的 `type=站内`，站点结果区实际生成 `search.php?type=all&q=…&page=2`。沿该链接采集第一页 15 本、第二页 3 本，去重合计 18 本，末页无下一页。适配器校验链接的同源、搜索路径与关键词，并拒绝回退到上一页的响应。
-- 前端按书源显示加载数量及站点总数，独立请求下一页并按书籍 ID 去重追加。翻页失败保留已有结果和游标，切换关键词或书源时取消旧请求并重置结果。前后端回归覆盖游标串用、独立翻页、重试、重复书目和迟到响应，Draft PR 的 CI 留存首页和末页截图。
+- 前端按书源显示加载数量及站点总数，独立请求下一页并按书籍 ID 去重追加。翻页失败保留已有结果和游标，切换关键词或书源时取消旧请求并重置结果。前后端回归覆盖游标串用、独立翻页、重试、重复书目和迟到响应。[首页与末页回归截图](https://github.com/Aspeternity/pagegather/actions/runs/48123623378/artifacts/16196851163)
 - 发布前复核确认并修复三处问题。搜索 HTTP 连接断开后，取消信号传入两个书源和现有采集引擎。真实 CDP 单并发测试验证取消后的下一笔搜索可立即取得名额，同时运行的目录读取保持独立。
 - API 提供稳定的 `pageId` 和 `nextPageId`，浏览器按书源记录已到达的页面，遇到三页循环时结束翻页。稳定身份独立于游标的随机 IV，九九藏书网的首搜、默认第一页和实际分页地址按逻辑页归一。
 - 九九藏书网核对最终地址的来源、搜索参数及预期页码，同时验证结果标题中的关键词和分页组件的页码，再判定结果及有效空页。实机复测「盗墓笔记」仍按站点链接加载 15 + 3 本，共 18 本，末页结束。
