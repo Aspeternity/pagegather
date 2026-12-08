@@ -145,6 +145,10 @@ test('99csw keeps empty results, HTTP failures, unexpected pages and restricted 
   const home = 'https://www.99csw.com/';
   const cases = [
     ['empty', '<main><p>没有找到符合条件的图书</p></main>', searchUrl, {}, null, 1],
+    ['zero-count-with-recommendations', '<div id="right"><div>当前位置: 搜索 ( 共有 0 本有关于样本的图书 )</div>'
+      + searchPage + '</div>', searchUrl, {}, null, 1],
+    ['declared-matches-with-missing-cards', '<div id="right"><div>当前位置: 搜索 ( 共有 1 本有关于样本的图书 )</div>'
+      + '<ul class="list_box"></ul></div>' + searchPage, searchUrl, {}, 'search_page_invalid', 1],
     ['footer-only', '<div><footer><p>没有找到相关作品</p></footer></div>', searchUrl, {}, 'search_page_invalid', 1],
     ['error', '<title>服务出错</title>' + searchPage, searchUrl, {}, 'search_page_invalid', 1],
     ['other-route', searchPage, 'https://www.99csw.com/popular/index.php', {}, 'search_page_invalid', 1],

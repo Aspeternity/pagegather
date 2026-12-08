@@ -13,6 +13,7 @@ const hidden = 'acronym,bdo,big,cite,code,dfn,kbd,q,s,samp,strike,tt,u,var,scrip
 const unavailable = '书源暂不可访问。';
 const searchPath = '/book/search.php';
 const emptySearch = /^(?:很抱歉[，,：:\s]*)?(?:(?:没有(?:找到|搜索到)|未找到)(?:符合条件的|相关的?|匹配的)?(?:作品|图书|书籍|小说|结果)|无匹配(?:结果|作品|图书)|(?:共(?:找到)?|找到)\s*0\s*(?:条|本|部|个)(?:结果|作品|图书)?)[。！!\s]*$/u;
+const reportedSearchCount = /^当前位置\s*[:：]\s*搜索\s*[（(]\s*共有\s*(\d+)\s*本有关于.{0,160}的图书\s*[）)]$/u;
 const searchErrorTitle = /^(?:服务(?:器)?(?:出错|错误|异常)|站点(?:出错|错误|异常)|系统错误|页面不存在|系统维护(?:中)?|Service Unavailable|Internal Server Error)$/iu;
 const collapse = (value) => value.replace(/\s+/gu, ' ').trim();
 
@@ -68,7 +69,10 @@ function classifySearch(html, finalUrl, requestedUrl) {
   if (!target || target.pathname !== searchPath) {
     return { type: 'unexpected_page', valid: false, terminal: true, reason: 'unexpected_search_url' };
   }
-  const list = $('ul.list_box');
+  const resultHeading = $('#right').children().toArray().find(node => reportedSearchCount.test(collapse($(node).text())));
+  const reportedCount = resultHeading ? Number(reportedSearchCount.exec(collapse($(resultHeading).text()))[1]) : null;
+  if (reportedCount === 0) return { type: 'empty_results', valid: true, books: [] };
+  const list = resultHeading ? $(resultHeading).next('ul.list_box') : $('ul.list_box');
   const books = new Map();
   for (const item of list.children('li').toArray()) {
     const card = $(item);
@@ -81,6 +85,7 @@ function classifySearch(html, finalUrl, requestedUrl) {
     books.set(ref.key, { ...ref, title, author: authorIn($, card), cover: cover?.href });
   }
   if (books.size) return { type: 'search_results', valid: true, books: [...books.values()] };
+  if (reportedCount !== null) return { type: 'unknown', valid: false, reason: 'search_structure_missing' };
   $('header,footer,nav,aside,script,style,noscript').remove();
   const hasEmptyMessage = $('body').find('p,div,li,td,section').toArray()
     .some(node => emptySearch.test(collapse($(node).text())));
