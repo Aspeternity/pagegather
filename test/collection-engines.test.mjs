@@ -432,8 +432,9 @@ test('passive Cloudflare scripts and a generic access-denied title are not chall
 
 test('native fallback and FlareSolverr prioritize valid business HTML and classify terminal results', async t => {
   const challenge = '<title>Just a moment...</title>';
-  const valid = '<div id="content">Chapter about window._cf_chl_opt</div>';
-  const headers = { 'content-type': 'text/html', 'cf-mitigated': 'Challenge', 'retry-after': '19' };
+  const valid = '<div id="content">Chapter about window._cf_chl_opt</div>'
+    + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
+  const headers = { 'content-type': 'text/html' };
   const validate = text => text.startsWith('<div id="content">');
   const site = await serve(t, (_req, res) => res.writeHead(200, headers).end('\uFEFF' + valid));
   let flareCalls = 0;
@@ -444,7 +445,10 @@ test('native fallback and FlareSolverr prioritize valid business HTML and classi
     const solution = { url, status: 200, headers, response: '\uFEFF' + valid };
     let data = { status: 'ok', solution, startTimestamp: 50, endTimestamp: 57 };
     switch (path) {
-      case '/challenge': solution.response = challenge; break;
+      case '/challenge':
+        solution.headers = { ...headers, 'cf-mitigated': 'Challenge', 'retry-after': '19' };
+        solution.response = challenge;
+        break;
       case '/missing': delete solution.status; break;
       case '/invalid': solution.status = 101; break;
       case '/invalid-body': delete solution.response; solution.headers = {}; break;
@@ -482,6 +486,39 @@ test('native fallback and FlareSolverr prioritize valid business HTML and classi
   });
   assert.ok(logs.some(line => /code=access_challenge.*page_ms=7/u.test(line)));
   assert.doesNotMatch(logs.join('\n'), /flare-secret|service-secret|cookie-secret|path-secret/u);
+});
+
+test('an explicit Cloudflare challenge overrides a positive validator in native fallback and FlareSolverr', async t => {
+  const body = '<div id="fixture">Valid-looking content</div>';
+  const headers = { 'content-type': 'text/html', 'cf-mitigated': 'Challenge', 'retry-after': '19' };
+  const validate = html => html.includes('id="fixture"');
+  const site = await serve(t, (_req, res) => res.writeHead(200, headers).end(body));
+  let flareCalls = 0;
+  const flare = await serve(t, async (req, res) => {
+    flareCalls++;
+    const { url } = await readJson(req);
+    const challenged = new URL(url).pathname === '/challenged';
+    res.end(JSON.stringify({ status: 'ok', solution: {
+      url, status: 200, headers: challenged ? headers : { 'content-type': 'text/html' },
+      response: challenged ? body : body + '<p>fallback response</p>',
+    } }));
+  });
+  const config = {
+    ...engineDefaults, flare, flareSession: false, flareReuseCookies: false,
+    sources: { nativeFixture: 'native', flareFixture: 'flare' }, fallbacks: { nativeFixture: 'flare' },
+  };
+  const engines = collectionEngines(() => config, { logger: { warn() {}, debug() {} } });
+  t.after(() => engines.close());
+  await t.test('native fallback checks the challenge header first', async () => {
+    const result = await engines.fetcher('nativeFixture')(site + '/clear', { validate });
+    assert.match(await result.text(), /fallback response/u);
+    assert.equal(flareCalls, 1);
+  });
+  await t.test('FlareSolverr reports the current challenge despite the matching body', async () => {
+    await assert.rejects(engines.fetcher('flareFixture')(site + '/challenged', { validate }), {
+      reason: 'access_challenge', httpStatus: 200, retryAfter: 19,
+    });
+  });
 });
 
 test('a terminal business response only leases a fallback once a repeat on that engine returns valid content', async t => {
@@ -630,11 +667,11 @@ test('source validators preserve successful business pages and surface genuine a
   const unexpectedPage = '<title>服务错误</title>';
   const challengePage = '<title>Just a moment...</title>';
   for (const [createSource, emptySearch] of [
-    [create99csw, '<p>没有找到相关作品</p>'],
+    [create99csw, '<div id="right"><div>当前位置: 搜索 ( 共有 0 本有关于样本的图书 )</div></div>'],
     [createHetushu, '<p>没有找到作品</p>'],
   ]) {
     let body = emptySearch;
-    let headers = hints;
+    let headers = {};
     let calls = 0;
     const source = createSource({ requestGap: 0, fetcher: async (_url, options) => {
       calls++;
@@ -647,13 +684,15 @@ test('source validators preserve successful business pages and surface genuine a
     headers = {};
     body = unexpectedPage;
     await assert.rejects(source.search('样本'), /搜索/u);
-    body = challengePage;
+    body = emptySearch;
     headers = hints;
     await assert.rejects(source.search('样本'), { reason: 'access_challenge', httpStatus: 200, retryAfter: 45 });
     if (source.id === '99csw') {
       await assert.rejects(source.search('样本'), { reason: 'access_challenge' });
       assert.equal(calls, 3);
     }
+    const bodyChallenge = createSource({ requestGap: 0, fetcher: async () => new Response(challengePage) });
+    await assert.rejects(bodyChallenge.search('样本'), { reason: 'access_challenge', httpStatus: 200 });
   }
 
   const denied = create99csw({ requestGap: 0, fetcher: async () => new Response('Forbidden', { status: 403 }) });
@@ -731,7 +770,13 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
       else res.writeHead(403, { 'cf-mitigated': 'challenge' }).end('blocked');
     } else if (path === '/valid' || path === '/slow-target') {
       if (path === '/slow-target') await new Promise(resolve => setTimeout(resolve, 750));
-      html(res, validPage, 200, { 'cf-mitigated': 'Challenge' });
+      html(res, validPage);
+    } else if (path === '/challenged-business-document') {
+      html(res, validPage, 200, { 'cf-mitigated': 'Challenge', 'retry-after': '19' });
+    } else if (path === '/challenged-business-dom') {
+      html(res, '<body><script>const book = document.createElement("div"); book.id = "content";'
+        + 'book.textContent = "正文"; document.body.append(book); document.currentScript.remove();</script></body>',
+      200, { 'cf-mitigated': 'Challenge', 'retry-after': '19' });
     } else if (path === '/redirect') {
       redirect(res, '/valid');
     } else if (path === '/redirect-text') {
@@ -892,6 +937,11 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
   assert.equal(engines.status().activeFallbacks['99csw']?.engine, 'cdp');
 
   const validate = text => text.includes('id="content"') && text.includes('正文');
+  await t.test('the current challenge header takes precedence over CDP business validation', async () => {
+    for (const path of ['/challenged-business-document', '/challenged-business-dom']) {
+      await assert.rejects(get(path, { validate }), { reason: 'access_challenge', httpStatus: 200, retryAfter: 19 });
+    }
+  });
   await t.test('follows same-origin HTTP, client and POST redirects to validated raw HTML', async () => {
     for (const path of ['/redirect', '/redirect-text', '/redirect-cookie', '/recover', '/inline', '/external', '/post', '/meta', '/delayed-redirect']) {
       const response = await get(path, { validate });

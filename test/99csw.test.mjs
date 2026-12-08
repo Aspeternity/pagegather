@@ -8,10 +8,13 @@ import { createImporter, openLibrary } from '../src/library.mjs';
 import { create99csw, parseCatalog, parseChapter, parseSearch, reference } from '../src/sources/99csw.mjs';
 
 const ref = reference('https://m.99csw.com/book/123/index.html?from=menu#dir');
-const searchPage = `<ul class="list_box"><li>
+const bookCards = `<ul class="list_box"><li>
   <img src="cover.pic/cover_123.jpg"><h2><a href="/book/123/index.htm">样本书</a></h2>
   <h4>作者：<a href="/author/7/">样本作者</a></h4>
 </li></ul>`;
+const searchHeading = count => `<div>当前位置: 搜索 ( 共有 ${count} 本有关于样本的图书 )</div>`;
+const searchPage = `<div id="right">${searchHeading(1)}${bookCards}</div>`;
+const emptySearchPage = `<div id="right">${searchHeading(0)}</div>`;
 const catalogPage = `<div id="book_info"><h2>样本书</h2><img src="../cover.pic/cover_123.jpg">
   <h4>分类：样本</h4><h4>作者: <a href="/author/7/">样本作者</a></h4></div>
   <dl id="dir"><dt>第一卷</dt><dd><a href="29.htm">开篇</a></dd>
@@ -19,7 +22,7 @@ const catalogPage = `<div id="book_info"><h2>样本书</h2><img src="../cover.pi
 const [firstChapter] = parseCatalog(catalogPage, ref).chapters;
 const homePage = '<title>九九藏书网</title><form action="/book/search.php" method="get">'
   + '<input name="s"><input name="type"><input name="q"></form>'
-  + searchPage + '<footer><p>没有找到相关作品</p></footer>'
+  + bookCards + '<footer><p>没有找到相关作品</p></footer>'
   + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
 const searchUrl = 'https://www.99csw.com/book/search.php';
 
@@ -36,7 +39,7 @@ test('99csw normalizes book URLs, parses titles and authors, and preserves catal
   assert.throws(() => reference('https://www.99csw.com.example.org/book/123/'), /目录链接/u);
   assert.throws(() => reference('https://www.99csw.com:1234/book/123/'), /目录链接/u);
   assert.deepEqual(parseSearch(searchPage), [{ ...ref, title: '样本书', author: '样本作者', cover: 'https://www.99csw.com/book/cover.pic/cover_123.jpg' }]);
-  assert.deepEqual(parseSearch('<p>没有找到符合条件的图书</p>'), []);
+  assert.deepEqual(parseSearch(emptySearchPage), []);
   assert.throws(() => parseSearch('<title>服务出错</title>'), /异常搜索页面/u);
   const { chapters } = parseCatalog(catalogPage, ref);
   assert.deepEqual(chapters.map(({ key, part, partIndex, position }) => [key, part, partIndex, position]), [
@@ -144,11 +147,10 @@ test('99csw retries a confirmed same-origin homepage once under the original bud
 test('99csw keeps empty results, HTTP failures, unexpected pages and restricted homepages distinct', async () => {
   const home = 'https://www.99csw.com/';
   const cases = [
-    ['empty', '<main><p>没有找到符合条件的图书</p></main>', searchUrl, {}, null, 1],
-    ['zero-count-with-recommendations', '<div id="right"><div>当前位置: 搜索 ( 共有 0 本有关于样本的图书 )</div>'
-      + searchPage + '</div>', searchUrl, {}, null, 1],
-    ['declared-matches-with-missing-cards', '<div id="right"><div>当前位置: 搜索 ( 共有 1 本有关于样本的图书 )</div>'
-      + '<ul class="list_box"></ul></div>' + searchPage, searchUrl, {}, 'search_page_invalid', 1],
+    ['empty', emptySearchPage, searchUrl, {}, null, 1],
+    ['zero-count-with-recommendations', `<div id="right">${searchHeading(0)}${bookCards}</div>`, searchUrl, {}, null, 1],
+    ['declared-matches-with-missing-cards', `<div id="right">${searchHeading(1)}<ul class="list_box"></ul></div>`
+      + bookCards, searchUrl, {}, 'search_page_invalid', 1],
     ['footer-only', '<div><footer><p>没有找到相关作品</p></footer></div>', searchUrl, {}, 'search_page_invalid', 1],
     ['error', '<title>服务出错</title>' + searchPage, searchUrl, {}, 'search_page_invalid', 1],
     ['other-route', searchPage, 'https://www.99csw.com/popular/index.php', {}, 'search_page_invalid', 1],
@@ -166,6 +168,26 @@ test('99csw keeps empty results, HTTP failures, unexpected pages and restricted 
     else if (reason === 'HTTP 403') await assert.rejects(source.search('样本'), /HTTP 403/u, name);
     else await assert.rejects(source.search('样本'), { reason }, name);
     assert.equal(calls, count, name);
+  }
+});
+
+test('99csw rejects unrelated documents served at the search URL', async t => {
+  const cases = [
+    ['homepage', homePage],
+    ['recommendations', `<title>图书推荐</title><div id="right"><h2>推荐书单</h2>${bookCards}</div>`],
+    ['unrelated empty message', '<title>帮助</title><main><h1>收藏夹</h1><p>没有找到相关作品</p></main>'],
+    ['empty recommendation list', '<title>图书推荐</title><div id="right"><ul class="list_box"></ul></div>'],
+  ];
+  for (const [name, html] of cases) {
+    await t.test(name, async () => {
+      let calls = 0;
+      const source = create99csw({ requestGap: 0, fetcher: async () => {
+        calls++;
+        return observedPage(html, searchUrl);
+      } });
+      await assert.rejects(source.search('样本'), { reason: 'search_page_invalid' });
+      assert.equal(calls, 1);
+    });
   }
 });
 

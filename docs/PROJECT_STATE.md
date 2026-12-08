@@ -10,6 +10,11 @@
 - 本地单测 35 项通过，默认跳过真实浏览器父测试。启用真实 Chromium 后 43 项通过，零跳过，覆盖同 URL 跨文档、空结果和异常页、重试与退避、取消及资源清理。本轮以 Draft PR 等待独立审查。
 - 如站点要求人工验证，可在普通浏览器访问九九藏书网，完成站点提示后使用站内搜索。获得目录链接可使用拾页已有的目录链接导入入口，在线采集仍受该站点当前访问状态约束。
 
+### 发布前复核
+
+- 在 `ac2a53e` 复现了搜索 URL 下普通首页、推荐书单、无关空提示和空推荐列表被当成有效搜索响应的问题。搜索结果必须有实机观察到的站点结果标题和紧随其后的结果列表，只有明确的零计数才返回空结果。
+- 当前响应的 `cf-mitigated: challenge` 优先于源码或渲染正文的业务校验。原生回退、FlareSolverr 与真实 CDP 均有对照用例，两个书源的直接读路径也遵守同一判据。[Cloudflare 响应头说明](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
+
 ## v0.2.0 · 2026-12-08
 
 - 正式集成 PR #2 以 Merge Commit `0dfed7a` 合入 `main`，保留独立复审通过的 `a0a2c5f` 及其完整开发历史。合并文件树与 CI 测试的文件树一致。[集成 PR](https://github.com/Aspeternity/pagegather/pull/2)

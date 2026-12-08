@@ -124,6 +124,10 @@ export function looksLikeChallengeHtml(html) {
   return Boolean(challengeHtmlCause(html));
 }
 
+export function hasChallengeHeader(headers) {
+  return headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge';
+}
+
 export function collectionPage(response) {
   return responsePages.get(response) ?? { url: response.url || null };
 }
@@ -445,9 +449,8 @@ function challengeCause(cfMitigated, html) {
 }
 
 function isRawBodyAccepted(status, contentType, text, cfMitigated, assessment) {
-  if (status !== 200) return false;
+  if (status !== 200 || cfMitigated) return false;
   if (assessment.valid !== null) return assessment.valid;
-  if (cfMitigated) return false;
   const isHtml = looksLikeHtmlText(text) || Boolean(contentType && /html/iu.test(contentType));
   if (!isHtml) return true;
   return !looksLikeChallengeHtml(text) && !hasClientRedirectCue(text) && !hasAsyncLoadingShell(text);
@@ -784,7 +787,7 @@ function sanitizeHeaders(raw) {
 }
 
 function isBlockedStatus(response) {
-  if ((response.headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge') return true;
+  if (hasChallengeHeader(response.headers)) return true;
   if (response.status === 403) return true;
   if (response.status === 503) {
     const server = (response.headers.get('server') ?? '').toLowerCase();
@@ -794,21 +797,21 @@ function isBlockedStatus(response) {
 }
 
 async function inspectBlockedResponse(response, options = {}) {
-  const cfMitigated = (response.headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
   if (NULL_BODY_STATUSES.has(response.status) || response.status === 404) {
     return { blocked: false, response };
   }
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   const isHtmlLike = !contentType || contentType.includes('text/html') || contentType.includes('application/xhtml');
   if (response.status === 200) {
-    if (!isHtmlLike && !cfMitigated && !options.validate && !options.classifyPage) return { blocked: false, response };
+    if (hasChallengeHeader(response.headers)) return { blocked: true, response };
+    if (!isHtmlLike && !options.validate && !options.classifyPage) return { blocked: false, response };
     const buffer = await readResponseBytes(response);
     const text = stripUtf8Bom(buffer.toString('utf8'));
     const meta = collectionPage(response);
     const assessment = meta.assessment ?? assessPage(text, options, meta.url);
     const rebuilt = pageResponse(buffer, { status: response.status, headers: sanitizeHeaders(response.headers) }, { ...meta, assessment });
     if (assessment.valid === true) return { blocked: false, response: rebuilt };
-    if (cfMitigated || looksLikeChallengeHtml(text)) return { blocked: true, response: rebuilt };
+    if (looksLikeChallengeHtml(text)) return { blocked: true, response: rebuilt };
     return { blocked: false, response: rebuilt };
   }
   if (isBlockedStatus(response)) return { blocked: true, response };
@@ -910,7 +913,7 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
   const headers = sanitizeHeaders(solution.headers);
   const contentType = headers.get('content-type');
   const retryAfter = parseRetryAfterSeconds(headers.get('retry-after'));
-  const cfMitigated = (headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
+  const cfMitigated = hasChallengeHeader(headers);
 
   if (NULL_BODY_STATUSES.has(status)) {
     emitLog('debug', 'ok', 'null_body_ok', { status, contentType, finalUrl });
@@ -926,7 +929,7 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
 
   if (status === 200) {
     const assessment = assessPage(cleanedText, options, observedUrl);
-    if (assessment.valid === true) {
+    if (assessment.valid === true && !cfMitigated) {
       emitLog('debug', 'ok', 'extracted_ok', { status, contentType, finalUrl, assessment });
       return pageResponse(body, { status, headers }, { url: observedUrl, assessment, externalStarted: true });
     }
@@ -2097,7 +2100,7 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       const { status, headers: respHeaders, body, location, contentType, isRedirect, finalUrl } = checked;
       const navSeq = documentFor(currentResponse)?.seq;
       const retryAfter = parseRetryAfterSeconds(respHeaders.get('retry-after'));
-      const cfMitigated = (respHeaders.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
+      const cfMitigated = hasChallengeHeader(respHeaders);
       if (body === null && NULL_BODY_STATUSES.has(status)) {
         logOutcome({ level: 'debug', code: 'ok', stage: 'null_body_ok', status, location, contentType, finalUrl, hop, useStateMeta: false });
         return new Response(null, { status, headers: respHeaders });
