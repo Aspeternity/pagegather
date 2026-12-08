@@ -153,11 +153,15 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
 
   async function read(url, options = {}) {
     if (!localUrl(url)) throw new Error('数据源返回了不受支持的链接。');
+    const callerSignal = options.signal;
+    callerSignal?.throwIfAborted();
     const start = Math.max(Date.now(), nextRequest, pauseUntil);
     nextRequest = start + requestGap;
-    await delay(Math.max(start - Date.now(), 0));
-    if (pauseUntil > Date.now()) await delay(pauseUntil - Date.now());
-    const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
+    await delay(Math.max(start - Date.now(), 0), undefined, { signal: callerSignal });
+    if (pauseUntil > Date.now()) await delay(pauseUntil - Date.now(), undefined, { signal: callerSignal });
+    const timeoutSignal = AbortSignal.timeout(timeout());
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+    const response = await fetcher(url, { ...options, redirect: 'error', signal });
     if (hasChallengeHeader(response.headers)) {
       await response.body?.cancel();
       throw challenge(response);
@@ -171,11 +175,11 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
     throw new Error(`数据源返回 HTTP ${response.status}`);
   }
 
-  async function readPage(url, parse, headers, transportMessage) {
+  async function readPage(url, parse, headers, transportMessage, signal) {
     let response;
     let html;
     try {
-      response = await read(url, { headers, validate: html => Boolean(parse(html)) });
+      response = await read(url, { headers, validate: html => Boolean(parse(html)), signal });
       html = await readResponseText(response);
     } catch (error) {
       if (transportMessage && (error instanceof TypeError || error.name === 'TimeoutError')) {
@@ -183,6 +187,7 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
       }
       throw error;
     }
+    signal?.throwIfAborted();
     try { return parse(html); }
     catch (error) {
       if (looksLikeChallengeHtml(html)) throw challenge(response, error);
@@ -192,11 +197,11 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
 
   return {
     id: 'hetushu', name: '和图书', reference,
-    async search(query) {
+    async search(query, { signal } = {}) {
       const url = new URL('/search/', origin);
       url.searchParams.set('keyword', query);
       // Requests from the site's search form include the same-origin referrer.
-      return readPage(url.href, parseSearch, { referer: `${origin}/` }, '暂时无法访问和图书的搜索服务，请稍后重试。');
+      return readPage(url.href, parseSearch, { referer: `${origin}/` }, '暂时无法访问和图书的搜索服务，请稍后重试。', signal);
     },
     catalog: ref => readPage(ref.url, html => parseCatalog(html, ref)),
     async chapter(chapter) {

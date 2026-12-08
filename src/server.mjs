@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createHetushu } from './sources/hetushu.mjs';
 import { create99csw } from './sources/99csw.mjs';
+import { createSourceSearch } from './source-search.mjs';
 import { EngineError, collectionEngines, normalizeSettings, serviceAddress, validateSettings } from './collection-engines.mjs';
 import { assetName, storeAsset } from './assets.mjs';
 import { createImporter, openLibrary } from './library.mjs';
@@ -77,19 +78,7 @@ app.post('/api/engines/:engine/test', async (req, res) => {
   }
 });
 app.get('/api/sources', (_req, res) => res.json([...sources.values()].map(({ id, name }) => ({ id, name }))));
-app.get('/api/search', async (req, res) => {
-  const query = typeof req.query.q === 'string' && req.query.q.trim();
-  if (!query || query.length > 100) return fail(res, 400, '请输入 1 至 100 个字符的搜索词。');
-  const selected = [...sources.values()].filter(({ id }) => !req.query.source || req.query.source === id);
-  if (!selected.length) return fail(res, 404, '数据源不存在。');
-  const results = await Promise.all(selected.map(async (adapter) => {
-    try {
-      const books = await adapter.search(query);
-      return { id: adapter.id, name: adapter.name, books: books.map((item) => ({ ...item, bookId: library.find(adapter.id, item.key)?.id })) };
-    } catch (error) { return { id: adapter.id, name: adapter.name, error: error.message, books: [] }; }
-  }));
-  res.json(results);
-});
+app.get('/api/search', createSourceSearch(sources, (id, key) => library.find(id, key)?.id));
 app.get('/api/books', (_req, res) => res.json(library.list()));
 app.post('/api/books/upload', upload('25mb'), async (req, res) => {
   let file;

@@ -12,7 +12,7 @@ const chapterBlocks = 'div,p,section,h3,h4,hr,blockquote,figure,img';
 const hidden = 'acronym,bdo,big,cite,code,dfn,kbd,q,s,samp,strike,tt,u,var,script,style,noscript,iframe,.mask,[hidden],[aria-hidden="true"],#note_box';
 const unavailable = '书源暂不可访问。';
 const searchPath = '/book/search.php';
-const reportedSearchCount = /^当前位置\s*[:：]\s*搜索\s*[（(]\s*共有\s*(\d+)\s*本有关于.{0,160}的图书\s*[）)]$/u;
+const reportedSearchCount = /^当前位置\s*[:：]\s*搜索\s*[（(]\s*共有\s*(\d+)\s*本有关于(.{0,160})的图书\s*[）)]$/u;
 const searchErrorTitle = /^(?:服务(?:器)?(?:出错|错误|异常)|站点(?:出错|错误|异常)|系统错误|页面不存在|系统维护(?:中)?|Service Unavailable|Internal Server Error)$/iu;
 const collapse = (value) => value.replace(/\s+/gu, ' ').trim();
 
@@ -45,7 +45,61 @@ function authorIn($, root) {
   return heading ? collapse($(heading).text()).replace(/^作者\s*[:：]\s*/u, '') : '';
 }
 
-function classifySearch(html, finalUrl, requestedUrl) {
+function searchPageUrl(value, base, identity) {
+  const url = value && URL.parse(value, base);
+  if (!url || url.origin !== identity.origin || url.pathname !== searchPath || url.username || url.password) return null;
+  if (url.searchParams.getAll('q').length !== 1) return null;
+  for (const key of ['s', 'type', 'q']) {
+    const values = url.searchParams.getAll(key);
+    const expected = identity.searchParams.get(key);
+    // The search form uses type=站内 while the site's own paginator sends type=all.
+    const sitePaginationType = key === 'type' && expected === '站内' && values[0] === 'all';
+    if (values.length > 1 || (values.length && values[0] !== expected && !sitePaginationType)) return null;
+  }
+  url.hash = '';
+  return url;
+}
+
+function sameSearchPage(left, right) {
+  if (!left || !right) return false;
+  const canonical = value => {
+    const url = new URL(value);
+    url.hash = '';
+    url.searchParams.sort();
+    return url.href;
+  };
+  return canonical(left) === canonical(right);
+}
+
+function searchPageIdentity(value) {
+  if (!value) return '';
+  const params = new URL(value).searchParams;
+  for (const name of ['s', 'type', 'q']) params.delete(name);
+  const pages = params.getAll('page');
+  if (pages.length === 1 && pages[0] === '1') params.delete('page');
+  params.sort();
+  return params.toString();
+}
+
+function searchPagination($, pagers, target, identity, previous) {
+  if (target.origin !== identity.origin) return { number: null, nextPage: null };
+  const fraction = pagers.toArray().map(node => /\b(\d+)\s*\/\s*(\d+)\b/u.exec($(node).text())).find(Boolean);
+  const number = fraction ? Number(fraction[1]) : null;
+  if (fraction && number >= Number(fraction[2])) return { number, nextPage: null };
+  for (const node of pagers.find('a[href]').toArray()) {
+    const anchor = $(node);
+    const label = collapse(anchor.text());
+    const next = label === '下一页' || label === '下一頁' || (anchor.attr('rel') ?? '').split(/\s+/u).includes('next');
+    if (!next && (number === null || label !== String(number + 1))) continue;
+    const url = searchPageUrl(anchor.attr('href'), target, identity);
+    if (url && !sameSearchPage(url, target) && !sameSearchPage(url, previous)) {
+      return { number, nextPage: { url: url.href, referer: target.href, number: number === null ? null : number + 1 } };
+    }
+  }
+  return { number, nextPage: null };
+}
+
+function classifySearch(html, finalUrl, requestedUrl, identity, continuation) {
   const $ = load(html);
   const pageUrl = finalUrl || requestedUrl;
   const target = URL.parse(pageUrl);
@@ -68,12 +122,31 @@ function classifySearch(html, finalUrl, requestedUrl) {
   if (!target || target.pathname !== searchPath) {
     return { type: 'unexpected_page', valid: false, terminal: true, reason: 'unexpected_search_url' };
   }
+  if (identity && !searchPageUrl(pageUrl, identity, identity)) {
+    return { type: 'unexpected_page', valid: false, terminal: true, reason: 'search_response_mismatch' };
+  }
+  const requested = URL.parse(requestedUrl);
+  if (identity && searchPageIdentity(target) !== searchPageIdentity(requested)) {
+    return { type: 'unexpected_page', valid: false, terminal: true, reason: 'search_pagination_mismatch' };
+  }
   const resultHeading = $('#right').children().toArray().find(node => reportedSearchCount.test(collapse($(node).text())));
   if (!resultHeading) return { type: 'unknown', valid: false, reason: 'search_heading_missing' };
-  const totalCount = Number(reportedSearchCount.exec(collapse($(resultHeading).text()))[1]);
-  if (totalCount === 0) return { type: 'empty_results', valid: true, totalCount, pageResultCount: 0, books: [] };
+  const [, count, headingQuery] = reportedSearchCount.exec(collapse($(resultHeading).text()));
+  if (identity && collapse(headingQuery).normalize() !== collapse(identity.searchParams.get('q')).normalize()) {
+    return { type: 'unexpected_page', valid: false, terminal: true, reason: 'search_response_mismatch' };
+  }
+  const totalCount = Number(count);
   // Pagination belongs to the results section. Any other intervening element ends it.
   const list = $(resultHeading).nextAll().not('div.page').first().filter('ul.list_box');
+  const pagers = $(resultHeading).nextUntil(':not(div.page)').add(list.nextUntil(':not(div.page)'));
+  const { number, nextPage } = searchPagination($, pagers, target, identity ?? requested, continuation?.referer);
+  const requestedPage = requested?.searchParams.get('page');
+  const expected = continuation?.number ?? (requestedPage == null ? (continuation ? null : 1) : Number(requestedPage));
+  if (identity && ((continuation && sameSearchPage(target, continuation.referer))
+    || (expected != null && number != null && expected !== number))) {
+    return { type: 'unexpected_page', valid: false, terminal: true, reason: 'search_pagination_mismatch' };
+  }
+  if (totalCount === 0) return { type: 'empty_results', valid: true, totalCount, pageResultCount: 0, books: [], nextPage: null };
   if (!list.length) return { type: 'unknown', valid: false, reason: 'search_list_missing' };
   const books = new Map();
   for (const item of list.children('li').toArray()) {
@@ -87,7 +160,7 @@ function classifySearch(html, finalUrl, requestedUrl) {
     books.set(ref.key, { ...ref, title, author: authorIn($, card), cover: cover?.href });
   }
   if (!books.size) return { type: 'unknown', valid: false, reason: 'search_book_links_invalid' };
-  return { type: 'search_results', valid: true, totalCount, pageResultCount: books.size, books: [...books.values()] };
+  return { type: 'search_results', valid: true, totalCount, pageResultCount: books.size, books: [...books.values()], nextPage };
 }
 
 export function parseSearch(html, pageUrl = `${origin}${searchPath}`) {
@@ -242,6 +315,7 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
     try {
       response = await send(url.href, { ...extra, headers, redirect: 'error', signal: extra?.signal ?? AbortSignal.timeout(timeout()) });
     } catch (error) {
+      if (extra?.signal?.aborted && extra.signal.reason?.name !== 'TimeoutError') throw extra.signal.reason;
       if (error?.code === 'ENGINE_ERROR') {
         if (error.reason === 'access_challenge') pause(error, error.retryAfter);
         throw error;
@@ -278,52 +352,67 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
     }
   }
 
+  async function searchPage(query, continuation, { signal: callerSignal } = {}) {
+    callerSignal?.throwIfAborted();
+    const identity = new URL(searchPath, origin);
+    identity.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
+    const url = continuation ? searchPageUrl(continuation.url, identity, identity) : identity;
+    const previous = continuation && searchPageUrl(continuation.referer, identity, identity);
+    if (!url || (continuation && (!previous || sameSearchPage(url, previous)))) {
+      throw new EngineError('九九藏书网返回了无效的搜索分页链接。', { reason: 'search_page_invalid', stage: 'search_pagination_url' });
+    }
+    const budget = timeout();
+    const deadline = Date.now() + budget;
+    const timeoutSignal = AbortSignal.timeout(budget);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+    const requestId = randomBytes(8).toString('hex');
+    const classifyPage = (html, finalUrl) => classifySearch(html, finalUrl, url.href, identity, continuation);
+    const validate = html => Boolean(parseSearch(html, url.href));
+    let referer = previous?.href ?? `${origin}/index.php`;
+    let send = fetcher;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const response = await read(url.href, { referer }, { validate, classifyPage, requestId, attempt, signal, deadline }, send);
+      const meta = collectionPage(response);
+      const html = await readHtml(response);
+      callerSignal?.throwIfAborted();
+      const result = meta.assessment ?? classifyPage(html, meta.url);
+      if (result.valid) {
+        if (attempt === 2) {
+          logger.info?.(`[engine=adapter] source=99csw request_id=${requestId} attempt=2 stage=search_recovered `
+            + `nav_seq=${meta.navSeq ?? '-'} status=${response.status} page_type=${result.type} validation=true validation_reason=- `
+            + `total_results=${result.totalCount} page_results=${result.pageResultCount} `
+            + `trigger=same_origin_home_retry budget_exhausted=false cached_error=false external_started=${meta.externalStarted === true}`);
+        }
+        const { books, totalCount, pageResultCount, nextPage } = result;
+        return { books, totalCount, pageResultCount, nextPage };
+      }
+      if (looksLikeChallengeHtml(html)) {
+        throw challenge(response);
+      }
+      if (result.type !== 'home') {
+        throw new EngineError('九九藏书网返回了异常搜索页面。', {
+          reason: 'search_page_invalid', httpStatus: response.status, stage: result.reason,
+        });
+      }
+      const home = URL.parse(meta.url);
+      if (attempt === 2 || home?.origin !== url.origin || response.headers.has('retry-after')
+          || signal.aborted || Math.max(Date.now(), nextRequest) >= deadline) {
+        throw new EngineError('九九藏书网将搜索请求转到了首页，未返回搜索结果。', {
+          reason: 'search_landed_on_home', httpStatus: response.status,
+        });
+      }
+      referer = home.href;
+      if (meta.repeat) send = (_url, options) => meta.repeat(options);
+    }
+  }
+
   return {
     id: '99csw', name: '九九藏书网', reference,
-    async search(query) {
-      const url = new URL(searchPath, origin);
-      url.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
-      const budget = timeout();
-      const deadline = Date.now() + budget;
-      const signal = AbortSignal.timeout(budget);
-      const requestId = randomBytes(8).toString('hex');
-      const classifyPage = (html, finalUrl) => classifySearch(html, finalUrl, url.href);
-      const validate = html => Boolean(parseSearch(html, url.href));
-      let referer = `${origin}/index.php`;
-      let send = fetcher;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const response = await read(url.href, { referer }, { validate, classifyPage, requestId, attempt, signal, deadline }, send);
-        const meta = collectionPage(response);
-        const html = await readHtml(response);
-        const result = meta.assessment ?? classifyPage(html, meta.url);
-        if (result.valid) {
-          if (attempt === 2) {
-            logger.info?.(`[engine=adapter] source=99csw request_id=${requestId} attempt=2 stage=search_recovered `
-              + `nav_seq=${meta.navSeq ?? '-'} status=${response.status} page_type=${result.type} validation=true validation_reason=- `
-              + `total_results=${result.totalCount} page_results=${result.pageResultCount} `
-              + `trigger=same_origin_home_retry budget_exhausted=false cached_error=false external_started=${meta.externalStarted === true}`);
-          }
-          return result.books;
-        }
-        if (looksLikeChallengeHtml(html)) {
-          throw challenge(response);
-        }
-        if (result.type !== 'home') {
-          throw new EngineError('九九藏书网返回了异常搜索页面。', {
-            reason: 'search_page_invalid', httpStatus: response.status, stage: result.reason,
-          });
-        }
-        const home = URL.parse(meta.url);
-        if (attempt === 2 || home?.origin !== url.origin || response.headers.has('retry-after')
-            || signal.aborted || Math.max(Date.now(), nextRequest) >= deadline) {
-          throw new EngineError('九九藏书网将搜索请求转到了首页，未返回搜索结果。', {
-            reason: 'search_landed_on_home', httpStatus: response.status,
-          });
-        }
-        referer = home.href;
-        if (meta.repeat) send = (_url, options) => meta.repeat(options);
-      }
+    async search(query, options) {
+      return (await searchPage(query, undefined, options)).books;
     },
+    searchPage,
+    searchPageIdentity: continuation => searchPageIdentity(continuation?.url),
     catalog: ref => readPage(ref.url, html => parseCatalog(html, ref)),
     chapter: chapter => readPage(chapter.url, html => parseChapter(html, chapter)),
     image: (url) => read(url, undefined, { binary: true }),
