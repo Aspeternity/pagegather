@@ -29,6 +29,8 @@ import { create99csw } from '../src/sources/99csw.mjs';
 import { createHetushu } from '../src/sources/hetushu.mjs';
 import { openLibrary } from '../src/library.mjs';
 
+const paginated99cswSearch = await readFile(new URL('./fixtures/99csw-paginated-search.html', import.meta.url), 'utf8');
+
 async function serve(t, handler) {
   const server = createServer(handler);
   const blockedBrowserPorts = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
@@ -705,6 +707,42 @@ test('source validators preserve successful business pages and surface genuine a
   assert.equal(calls, 1);
 });
 
+test('native fetch and FlareSolverr use the same 99csw paginated results parser', async t => {
+  const site = await serve(t, (req, res) => {
+    assert.equal(new URL(req.url, 'http://fixture.test').pathname, '/book/search.php');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(paginated99cswSearch);
+  });
+  let flareCalls = 0;
+  const flare = await serve(t, async (req, res) => {
+    flareCalls++;
+    const { cmd, url } = await readJson(req);
+    assert.equal(cmd, 'request.get');
+    assert.equal(new URL(url).origin, site);
+    const response = await fetch(url);
+    res.end(JSON.stringify({ status: 'ok', solution: {
+      url, status: response.status, headers: Object.fromEntries(response.headers), response: await response.text(),
+    } }));
+  });
+  const config = {
+    ...engineDefaults, flare, flareSession: false, flareReuseCookies: false,
+    sources: { native99csw: 'native', flare99csw: 'flare' },
+  };
+  const engines = collectionEngines(() => config);
+  t.after(() => engines.close());
+  for (const id of ['native99csw', 'flare99csw']) {
+    await t.test(id, async () => {
+      const send = engines.fetcher(id);
+      const source = create99csw({ requestGap: 0, fetcher: (value, options) => {
+        const url = new URL(value);
+        return send(site + url.pathname + url.search, options);
+      } });
+      const books = await source.search('盗墓笔记');
+      assert.deepEqual(books.map(book => book.key), Array.from({ length: 15 }, (_, i) => `book/${101 + i}`));
+    });
+  }
+  assert.equal(flareCalls, 1);
+});
+
 test('Hetushu validates substep chapter HTML and fetches its original token as a subresource', async () => {
   const source = createHetushu({
     requestGap: 0,
@@ -757,7 +795,9 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
     res.writeHead(status, { location, ...headers }).end(body);
   const site = await serve(t, async (req, res) => {
     const path = new URL(req.url, 'http://fixture.test').pathname;
-    if (path === '/mutated') {
+    if (path === '/book/search.php') {
+      html(res, paginated99cswSearch);
+    } else if (path === '/mutated') {
       lastNavMode = req.headers['sec-fetch-mode'] ?? '';
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'session_ok=1; Path=/' })
         .end('<div id="x">RAW</div><script>document.getElementById("x").textContent="MUTATED"</script>');
@@ -897,7 +937,7 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
     ...engineDefaults,
     geoip: true,
     cdp: proxy,
-    sources: { hetushu: 'cdp', '99csw': 'native' },
+    sources: { hetushu: 'cdp', '99csw': 'native', cdp99csw: 'cdp' },
     fallbacks: { '99csw': 'cdp' },
   };
   const logs = [];
@@ -937,6 +977,15 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
   assert.equal(engines.status().activeFallbacks['99csw']?.engine, 'cdp');
 
   const validate = text => text.includes('id="content"') && text.includes('正文');
+  await t.test('real CDP delivers 99csw paginated HTML to the shared parser', async () => {
+    const send = engines.fetcher('cdp99csw');
+    const source = create99csw({ requestGap: 0, fetcher: (value, options) => {
+      const url = new URL(value);
+      return send(site + url.pathname + url.search, options);
+    } });
+    const books = await source.search('盗墓笔记');
+    assert.deepEqual(books.map(book => book.key), Array.from({ length: 15 }, (_, i) => `book/${101 + i}`));
+  });
   await t.test('the current challenge header takes precedence over CDP business validation', async () => {
     for (const path of ['/challenged-business-document', '/challenged-business-dom']) {
       await assert.rejects(get(path, { validate }), { reason: 'access_challenge', httpStatus: 200, retryAfter: 19 });

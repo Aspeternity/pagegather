@@ -69,10 +69,12 @@ function classifySearch(html, finalUrl, requestedUrl) {
     return { type: 'unexpected_page', valid: false, terminal: true, reason: 'unexpected_search_url' };
   }
   const resultHeading = $('#right').children().toArray().find(node => reportedSearchCount.test(collapse($(node).text())));
-  const reportedCount = resultHeading ? Number(reportedSearchCount.exec(collapse($(resultHeading).text()))[1]) : null;
-  if (reportedCount === null) return { type: 'unknown', valid: false, reason: 'search_structure_missing' };
-  if (reportedCount === 0) return { type: 'empty_results', valid: true, books: [] };
-  const list = $(resultHeading).next('ul.list_box');
+  if (!resultHeading) return { type: 'unknown', valid: false, reason: 'search_heading_missing' };
+  const totalCount = Number(reportedSearchCount.exec(collapse($(resultHeading).text()))[1]);
+  if (totalCount === 0) return { type: 'empty_results', valid: true, totalCount, pageResultCount: 0, books: [] };
+  // Pagination belongs to the results section. Any other intervening element ends it.
+  const list = $(resultHeading).nextAll().not('div.page').first().filter('ul.list_box');
+  if (!list.length) return { type: 'unknown', valid: false, reason: 'search_list_missing' };
   const books = new Map();
   for (const item of list.children('li').toArray()) {
     const card = $(item);
@@ -84,8 +86,8 @@ function classifySearch(html, finalUrl, requestedUrl) {
     const cover = siteUrl(card.find('img').first().attr('src'), pageUrl);
     books.set(ref.key, { ...ref, title, author: authorIn($, card), cover: cover?.href });
   }
-  if (books.size) return { type: 'search_results', valid: true, books: [...books.values()] };
-  return { type: 'unknown', valid: false, reason: 'search_structure_missing' };
+  if (!books.size) return { type: 'unknown', valid: false, reason: 'search_book_links_invalid' };
+  return { type: 'search_results', valid: true, totalCount, pageResultCount: books.size, books: [...books.values()] };
 }
 
 export function parseSearch(html, pageUrl = `${origin}${searchPath}`) {
@@ -298,6 +300,7 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
           if (attempt === 2) {
             logger.info?.(`[engine=adapter] source=99csw request_id=${requestId} attempt=2 stage=search_recovered `
               + `nav_seq=${meta.navSeq ?? '-'} status=${response.status} page_type=${result.type} validation=true validation_reason=- `
+              + `total_results=${result.totalCount} page_results=${result.pageResultCount} `
               + `trigger=same_origin_home_retry budget_exhausted=false cached_error=false external_started=${meta.externalStarted === true}`);
           }
           return result.books;
