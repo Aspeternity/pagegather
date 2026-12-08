@@ -25,6 +25,7 @@ const homePage = '<title>九九藏书网</title><form action="/book/search.php" 
   + bookCards + '<footer><p>没有找到相关作品</p></footer>'
   + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
 const searchUrl = 'https://www.99csw.com/book/search.php';
+const paginatedSearchPage = await readFile(new URL('./fixtures/99csw-paginated-search.html', import.meta.url), 'utf8');
 
 function observedPage(html, url, init) {
   const response = new Response(html, init);
@@ -47,6 +48,37 @@ test('99csw normalizes book URLs, parses titles and authors, and preserves catal
   ]);
   assert.throws(() => parseCatalog(catalogPage.replace('/123/17', '/456/17'), ref), /无效或重复/u);
   assert.throws(() => parseCatalog(catalogPage.replace('/123/17', '/123/29'), ref), /无效或重复/u);
+});
+
+test('99csw separates the reported total from the books on each search result page', async t => {
+  const secondPage = load(paginatedSearchPage);
+  secondPage('.page span').last().text('2/2');
+  secondPage('.list_box li').slice(0, 12).remove();
+  secondPage('.list_box h2 a').each((index, link) => {
+    secondPage(link).attr('href', `/book/${116 + index}/index.htm`);
+  });
+  const unpaged = load(searchPage);
+  unpaged('#right').children().first().replaceWith(searchHeading(2));
+  unpaged('.list_box').append('<li><h2><a href="/book/124/index.htm">另一本样本书</a></h2></li>');
+  const cases = [
+    ['one book without pagination', searchPage, 1, 1],
+    ['multiple books without pagination', unpaged.html(), 2, 2],
+    ['first page of paginated results', paginatedSearchPage, 18, 15],
+    ['last page of paginated results', secondPage.html(), 18, 3],
+    ['no matches', emptySearchPage, 0, 0],
+  ];
+  for (const [name, html, totalCount, pageResultCount] of cases) {
+    await t.test(name, async () => {
+      assert.equal(parseSearch(html).length, pageResultCount);
+      const assessments = [];
+      const source = create99csw({ requestGap: 0, fetcher: async (url, { classifyPage }) => {
+        assessments.push(classifyPage(html, url));
+        return observedPage(html, url);
+      } });
+      assert.equal((await source.search('样本')).length, pageResultCount);
+      assert.deepEqual(assessments.map(({ totalCount, pageResultCount }) => [totalCount, pageResultCount]), [[totalCount, pageResultCount]]);
+    });
+  }
 });
 
 test('99csw restores both paragraph layouts and rejects incomplete position data', () => {
@@ -185,8 +217,24 @@ test('99csw rejects unrelated documents served at the search URL', async t => {
         calls++;
         return observedPage(html, searchUrl);
       } });
-      await assert.rejects(source.search('样本'), { reason: 'search_page_invalid' });
+      await assert.rejects(source.search('样本'), { reason: 'search_page_invalid', stage: 'search_heading_missing' });
       assert.equal(calls, 1);
+    });
+  }
+});
+
+test('99csw distinguishes a missing results list from invalid book links', async t => {
+  const cases = [
+    ['list outside the results area', `<div id="right">${searchHeading(1)}<div class="page">1/2</div></div>${bookCards}`, 'search_list_missing'],
+    ['list under a different heading', `<div id="right">${searchHeading(1)}<div class="page">1/2</div><h2>推荐书单</h2>${bookCards}</div>`, 'search_list_missing'],
+    ['no parsable book links', `<div id="right">${searchHeading(1)}<div class="page">1/2</div>
+      <ul class="list_box"><li><h2><a href="https://unrelated.example/book/123/">站外链接</a></h2></li>
+      <li><h2><a href="/book/123/29.htm">章节链接</a></h2></li></ul></div>`, 'search_book_links_invalid'],
+  ];
+  for (const [name, html, stage] of cases) {
+    await t.test(name, async () => {
+      const source = create99csw({ requestGap: 0, fetcher: async () => observedPage(html, searchUrl) });
+      await assert.rejects(source.search('样本'), { reason: 'search_page_invalid', stage });
     });
   }
 });
