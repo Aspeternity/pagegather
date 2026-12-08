@@ -1,5 +1,12 @@
 # 拾页项目状态
 
+## v0.2.0 · 2026-12-08
+
+- 正式集成 PR #2 以 Merge Commit `0dfed7a` 合入 `main`，保留独立复审通过的 `a0a2c5f` 及其完整开发历史。合并文件树与 CI 测试的文件树一致。[集成 PR](https://github.com/Aspeternity/pagegather/pull/2)
+- 集成 CI 在 Linux 上使用真实 Chromium 完成 34 项测试，零失败、零跳过，Docker 镜像构建通过。[集成 CI](https://github.com/Aspeternity/pagegather/actions/runs/48028986512)
+- 应用与 npm 锁文件版本为 `0.2.0`。版本标签 `v0.2.0` 对应镜像 `ghcr.io/aspeternity/pagegather:v0.2.0`，镜像 Digest 和发布说明见 [GitHub Release](https://github.com/Aspeternity/pagegather/releases/tag/v0.2.0)。
+- 实机验收待验证持证 CloakBrowser、真实 FlareSolverr 实例及和图书、九九藏书网的线上采集。
+
 ## 2026-12-08 浏览器采集引擎专项修复
 
 ### 接力基线
