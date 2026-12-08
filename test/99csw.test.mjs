@@ -8,15 +8,29 @@ import { createImporter, openLibrary } from '../src/library.mjs';
 import { create99csw, parseCatalog, parseChapter, parseSearch, reference } from '../src/sources/99csw.mjs';
 
 const ref = reference('https://m.99csw.com/book/123/index.html?from=menu#dir');
-const searchPage = `<ul class="list_box"><li>
+const bookCards = `<ul class="list_box"><li>
   <img src="cover.pic/cover_123.jpg"><h2><a href="/book/123/index.htm">样本书</a></h2>
   <h4>作者：<a href="/author/7/">样本作者</a></h4>
 </li></ul>`;
+const searchHeading = count => `<div>当前位置: 搜索 ( 共有 ${count} 本有关于样本的图书 )</div>`;
+const searchPage = `<div id="right">${searchHeading(1)}${bookCards}</div>`;
+const emptySearchPage = `<div id="right">${searchHeading(0)}</div>`;
 const catalogPage = `<div id="book_info"><h2>样本书</h2><img src="../cover.pic/cover_123.jpg">
   <h4>分类：样本</h4><h4>作者: <a href="/author/7/">样本作者</a></h4></div>
   <dl id="dir"><dt>第一卷</dt><dd><a href="29.htm">开篇</a></dd>
   <dt>第二卷</dt><dd><a href="/book/123/17.htm">续章</a></dd></dl>`;
 const [firstChapter] = parseCatalog(catalogPage, ref).chapters;
+const homePage = '<title>九九藏书网</title><form action="/book/search.php" method="get">'
+  + '<input name="s"><input name="type"><input name="q"></form>'
+  + bookCards + '<footer><p>没有找到相关作品</p></footer>'
+  + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
+const searchUrl = 'https://www.99csw.com/book/search.php';
+
+function observedPage(html, url, init) {
+  const response = new Response(html, init);
+  Object.defineProperty(response, 'url', { value: url });
+  return response;
+}
 
 test('99csw normalizes book URLs, parses titles and authors, and preserves catalog order', () => {
   assert.equal(ref.url, 'https://www.99csw.com/book/123/index.htm');
@@ -25,7 +39,7 @@ test('99csw normalizes book URLs, parses titles and authors, and preserves catal
   assert.throws(() => reference('https://www.99csw.com.example.org/book/123/'), /目录链接/u);
   assert.throws(() => reference('https://www.99csw.com:1234/book/123/'), /目录链接/u);
   assert.deepEqual(parseSearch(searchPage), [{ ...ref, title: '样本书', author: '样本作者', cover: 'https://www.99csw.com/book/cover.pic/cover_123.jpg' }]);
-  assert.deepEqual(parseSearch('<p>没有找到符合条件的图书</p>'), []);
+  assert.deepEqual(parseSearch(emptySearchPage), []);
   assert.throws(() => parseSearch('<title>服务出错</title>'), /异常搜索页面/u);
   const { chapters } = parseCatalog(catalogPage, ref);
   assert.deepEqual(chapters.map(({ key, part, partIndex, position }) => [key, part, partIndex, position]), [
@@ -109,4 +123,113 @@ test('99csw reports upstream access errors and pauses further requests on a chal
   await assert.rejects(source.catalog(ref), { message: '书源暂不可访问。' });
   await assert.rejects(source.image('https://other.example.org/image.png'), /不受支持的链接/u);
   assert.equal(requests, 1);
+});
+
+test('99csw retries a confirmed same-origin homepage once under the original budget and returns the search results', async () => {
+  const calls = [];
+  const source = create99csw({ requestGap: 0, fetcher: async (url, options) => {
+    calls.push({ url, ...options });
+    if (calls.length === 1) return observedPage(homePage, 'https://www.99csw.com/');
+    return observedPage('<title>九九藏书网</title><form action="/book/search.php"><input name="q"></form>' + searchPage, searchUrl);
+  } });
+  const results = await source.search('样本 & 书');
+  assert.deepEqual(results.map(({ title, author }) => [title, author]), [['样本书', '样本作者']]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, calls[1].url);
+  assert.equal(new URL(calls[1].url).searchParams.get('q'), '样本 & 书');
+  assert.equal(calls[1].headers.referer, 'https://www.99csw.com/');
+  assert.equal(calls[0].signal, calls[1].signal);
+  assert.equal(calls[0].deadline, calls[1].deadline);
+  assert.equal(calls[0].requestId, calls[1].requestId);
+  assert.deepEqual(calls.map(call => call.attempt), [1, 2]);
+});
+
+test('99csw keeps empty results, HTTP failures, unexpected pages and restricted homepages distinct', async () => {
+  const home = 'https://www.99csw.com/';
+  const cases = [
+    ['empty', emptySearchPage, searchUrl, {}, null, 1],
+    ['zero-count-with-recommendations', `<div id="right">${searchHeading(0)}${bookCards}</div>`, searchUrl, {}, null, 1],
+    ['declared-matches-with-missing-cards', `<div id="right">${searchHeading(1)}<ul class="list_box"></ul></div>`
+      + bookCards, searchUrl, {}, 'search_page_invalid', 1],
+    ['footer-only', '<div><footer><p>没有找到相关作品</p></footer></div>', searchUrl, {}, 'search_page_invalid', 1],
+    ['error', '<title>服务出错</title>' + searchPage, searchUrl, {}, 'search_page_invalid', 1],
+    ['other-route', searchPage, 'https://www.99csw.com/popular/index.php', {}, 'search_page_invalid', 1],
+    ['alias-home', homePage, 'https://99csw.com/', {}, 'search_landed_on_home', 1],
+    ['restricted-home', homePage, home, { headers: { 'retry-after': '25' } }, 'search_landed_on_home', 1],
+    ['challenged-home', homePage, home, { headers: { 'cf-mitigated': 'challenge' } }, 'access_challenge', 1],
+    ['http-error', '<title>Access denied</title>', searchUrl, { status: 403 }, 'HTTP 403', 1],
+    ['rate-limit', homePage, home, { status: 429 }, 'http_error', 1],
+    ['same-home', homePage, home, {}, 'search_landed_on_home', 2],
+  ];
+  for (const [name, html, url, init, reason, count] of cases) {
+    let calls = 0;
+    const source = create99csw({ requestGap: 0, fetcher: async () => { calls++; return observedPage(html, url, init); } });
+    if (reason === null) assert.deepEqual(await source.search('样本'), [], name);
+    else if (reason === 'HTTP 403') await assert.rejects(source.search('样本'), /HTTP 403/u, name);
+    else await assert.rejects(source.search('样本'), { reason }, name);
+    assert.equal(calls, count, name);
+  }
+});
+
+test('99csw rejects unrelated documents served at the search URL', async t => {
+  const cases = [
+    ['homepage', homePage],
+    ['recommendations', `<title>图书推荐</title><div id="right"><h2>推荐书单</h2>${bookCards}</div>`],
+    ['unrelated empty message', '<title>帮助</title><main><h1>收藏夹</h1><p>没有找到相关作品</p></main>'],
+    ['empty recommendation list', '<title>图书推荐</title><div id="right"><ul class="list_box"></ul></div>'],
+  ];
+  for (const [name, html] of cases) {
+    await t.test(name, async () => {
+      let calls = 0;
+      const source = create99csw({ requestGap: 0, fetcher: async () => {
+        calls++;
+        return observedPage(html, searchUrl);
+      } });
+      await assert.rejects(source.search('样本'), { reason: 'search_page_invalid' });
+      assert.equal(calls, 1);
+    });
+  }
+});
+
+test('99csw logs cached errors and retains a newer deadline through late responses and expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const replies = [];
+  const logs = [];
+  const source = create99csw({
+    requestGap: 0,
+    logger: { warn: line => logs.push(line) },
+    fetcher: () => new Promise(resolve => replies.push(resolve)),
+  });
+  const older = source.search('第一笔');
+  const newer = source.search('第二笔');
+  const expectNewer = assert.rejects(newer, { reason: 'access_challenge', retryAfter: 90 });
+  const expectOlder = assert.rejects(older, { reason: 'access_challenge', retryAfter: 15 });
+  const challenge = retry => new Response('<title>Just a moment...</title>', {
+    status: 403, headers: { 'retry-after': String(retry), 'cf-mitigated': 'challenge' },
+  });
+  replies[1](challenge(90));
+  await expectNewer;
+  replies[0](challenge(15));
+  await expectOlder;
+  t.mock.timers.tick(16_000);
+  await assert.rejects(source.search('不可出现在日志中的搜索词'), { reason: 'access_challenge', retryAfter: 90 });
+  assert.equal(replies.length, 2);
+  assert.match(logs[0], /request_id=[a-f0-9]+ .*cached_error=true external_started=false/u);
+  assert.doesNotMatch(logs.join('\n'), /不可出现在日志中的搜索词/u);
+  t.mock.timers.tick(74_000);
+  const recovered = source.search('恢复');
+  replies[2](observedPage(searchPage, searchUrl));
+  assert.equal((await recovered).length, 1);
+});
+
+test('99csw skips the homepage retry when the original search budget is spent', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let calls = 0;
+  const source = create99csw({ requestGap: 0, timeout: () => 1000, fetcher: async () => {
+    calls++;
+    t.mock.timers.tick(1000);
+    return observedPage(homePage, 'https://www.99csw.com/');
+  } });
+  await assert.rejects(source.search('样本'), { reason: 'search_landed_on_home' });
+  assert.equal(calls, 1);
 });

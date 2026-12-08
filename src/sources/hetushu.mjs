@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
 import { setTimeout as delay } from 'node:timers/promises';
-import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
+import { EngineError, hasChallengeHeader, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
 
 const origin = 'https://www.hetushu.com';
 const bookPath = /^\/(book\d?)\/(\d+)(?:\/index\.html|\/)?$/u;
@@ -142,6 +142,15 @@ function parseChapterPage(html, chapter) {
 export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () => 18000 } = {}) {
   let nextRequest = 0;
   let pauseUntil = 0;
+  function challenge(response, cause) {
+    return new EngineError('和图书触发了访问验证，请稍后重试。', {
+      reason: 'access_challenge',
+      httpStatus: response.status,
+      retryAfter: parseRetryAfterSeconds(response.headers.get('retry-after')),
+      cause,
+    });
+  }
+
   async function read(url, options = {}) {
     if (!localUrl(url)) throw new Error('数据源返回了不受支持的链接。');
     const start = Math.max(Date.now(), nextRequest, pauseUntil);
@@ -149,6 +158,10 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
     await delay(Math.max(start - Date.now(), 0));
     if (pauseUntil > Date.now()) await delay(pauseUntil - Date.now());
     const response = await fetcher(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
+    if (hasChallengeHeader(response.headers)) {
+      await response.body?.cancel();
+      throw challenge(response);
+    }
     if (response.ok) return response;
     if (response.status === 429 || response.status === 503) {
       const retry = parseRetryAfterSeconds(response.headers.get('retry-after')) ?? 15;
@@ -172,14 +185,7 @@ export function createHetushu({ requestGap = 190, fetcher = fetch, timeout = () 
     }
     try { return parse(html); }
     catch (error) {
-      if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge' || looksLikeChallengeHtml(html)) {
-        throw new EngineError('和图书触发了访问验证，请稍后重试。', {
-          reason: 'access_challenge',
-          httpStatus: response.status,
-          retryAfter: parseRetryAfterSeconds(response.headers.get('retry-after')),
-          cause: error,
-        });
-      }
+      if (looksLikeChallengeHtml(html)) throw challenge(response, error);
       throw error;
     }
   }

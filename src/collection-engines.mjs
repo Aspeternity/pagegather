@@ -2,6 +2,7 @@ import { chromium } from 'playwright-core';
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { isIP } from 'node:net';
+import { load } from 'cheerio';
 import { maxImageSize } from './assets.mjs';
 
 const STICKY_FALLBACK_MS = 15 * 60 * 1000;
@@ -16,8 +17,9 @@ const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const STRIPPED_HEADERS = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive']);
 const SUBRESOURCE_PATH = /\.(?:jpe?g|png|gif|webp|bmp|ico|avif|json|xml)$/iu;
-const CHALLENGE_TITLE = /<title>\s*(?:Just a moment(?:\.{3}|…)|Attention Required!\s*\|\s*Cloudflare|DDoS-Guard|Access denied)\s*<\/title>/iu;
-const CHALLENGE_MARKER = /window\._cf_chl_opt|cf-browser-verification|cdn-cgi\/challenge-platform|challenges\.cloudflare\.com\/turnstile|checking your browser before accessing/iu;
+const CHALLENGE_HINT = /Just a moment|Attention Required!|DDoS-Guard|window\._cf_chl_opt|cf-browser-verification/iu;
+const CHALLENGE_TITLE = /^(?:Just a moment(?:\.{3}|…)|Attention Required!\s*\|\s*Cloudflare|DDoS-Guard)$/iu;
+const CHALLENGE_SCRIPT = /^\s*(?:\(function\s*\(\s*\)\s*\{\s*)?window\._cf_chl_opt\s*=\s*\{/u;
 const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?/iu;
 const CLIENT_NAV_SCRIPT_RE = /(?:window|document|top|self)?\.?location(?:\.href|\.replace|\.assign)?\s*[=(]/iu;
 const FORM_SUBMIT_RE = /<form\b[\s\S]{0,4096}\.submit\s*\(/iu;
@@ -29,6 +31,7 @@ const LOG_CONTENT_TYPES = new Set([
   'image/png', 'image/jpeg', 'image/gif', 'image/webp',
 ]);
 const flareSessionFailures = new WeakMap();
+const responsePages = new WeakMap();
 const NUMERIC_HOST_LABEL_RE = /^(?:0x[0-9a-f]+|[0-9]+)$/iu;
 
 export class EngineError extends Error {
@@ -100,13 +103,39 @@ function looksLikeHtmlText(text) {
     || head.startsWith('<title');
 }
 
-export function looksLikeChallengeHtml(html) {
-  if (typeof html !== 'string' || !html) return false;
+function challengeHtmlCause(html) {
+  if (typeof html !== 'string' || !html) return null;
   const sample = stripUtf8Bom(html).slice(0, 65536);
-  if (!looksLikeHtmlText(sample) && !/<(?:!doctype\s+html|html|head|title|body|meta|script)\b/iu.test(sample.slice(0, 512))) {
-    return false;
+  if (!CHALLENGE_HINT.test(sample)) return null;
+  const $ = load(sample);
+  if (CHALLENGE_TITLE.test($('head > title').first().text().trim())) return 'challenge_title';
+  if ($('form#cf-browser-verification, div#cf-browser-verification').length) return 'challenge_form';
+  for (const node of $('script').toArray()) {
+    const script = $(node);
+    const type = script.attr('type')?.toLowerCase();
+    if ((!type || ['text/javascript', 'application/javascript', 'module'].includes(type)) && CHALLENGE_SCRIPT.test(script.text())) {
+      return 'challenge_script';
+    }
   }
-  return CHALLENGE_TITLE.test(sample) || CHALLENGE_MARKER.test(sample);
+  return null;
+}
+
+export function looksLikeChallengeHtml(html) {
+  return Boolean(challengeHtmlCause(html));
+}
+
+export function hasChallengeHeader(headers) {
+  return headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge';
+}
+
+export function collectionPage(response) {
+  return responsePages.get(response) ?? { url: response.url || null };
+}
+
+function pageResponse(body, init, page) {
+  const response = new Response(body, init);
+  responsePages.set(response, page);
+  return response;
 }
 
 export function sanitizeUrlForLog(rawUrl) {
@@ -402,15 +431,32 @@ function checkValidate(text, options) {
   catch { return false; }
 }
 
-function isRawBodyAccepted(status, contentType, text, cfMitigated, options) {
-  if (status !== 200) return false;
-  const validated = checkValidate(text, options);
-  if (validated !== null) return validated;
-  if (cfMitigated) return false;
+function assessPage(text, options, url) {
+  if (typeof options?.classifyPage === 'function') {
+    try {
+      const assessment = options.classifyPage(stripUtf8Bom(text), url);
+      if (typeof assessment?.valid === 'boolean') return assessment;
+    } catch {}
+    return { type: 'unknown', valid: false, reason: 'validator_error' };
+  }
+  const valid = checkValidate(text, options);
+  return { type: valid ? 'content' : 'unknown', valid, reason: valid === false ? 'validation_failed' : null };
+}
+
+function challengeCause(cfMitigated, html) {
+  if (cfMitigated) return 'challenge_header';
+  return challengeHtmlCause(html);
+}
+
+function isRawBodyAccepted(status, contentType, text, cfMitigated, assessment) {
+  if (status !== 200 || cfMitigated) return false;
+  if (assessment.valid !== null) return assessment.valid;
   const isHtml = looksLikeHtmlText(text) || Boolean(contentType && /html/iu.test(contentType));
   if (!isHtml) return true;
   return !looksLikeChallengeHtml(text) && !hasClientRedirectCue(text) && !hasAsyncLoadingShell(text);
 }
+
+const diagnosticToken = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/u.test(value) ? value : '-';
 
 function formatOutcomeLog({
   engine,
@@ -427,6 +473,13 @@ function formatOutcomeLog({
   durationMs = 0,
   connectMs = null,
   pageMs = null,
+  requestId,
+  attempt,
+  navSeq,
+  assessment,
+  trigger,
+  budgetExhausted = false,
+  externalStarted = false,
 }) {
   const trail = statusTrail.length ? statusTrail.join('->') : '-';
   return [
@@ -434,8 +487,18 @@ function formatOutcomeLog({
     `source=${sourceId ?? '-'}`,
     `code=${code}`,
     `stage=${stage}`,
+    `request_id=${diagnosticToken(requestId)}`,
+    `attempt=${attempt ?? 1}`,
+    `nav_seq=${navSeq ?? '-'}`,
     `hop=${hop}`,
     `status=${status ?? '-'}`,
+    `page_type=${diagnosticToken(assessment?.type)}`,
+    `validation=${assessment?.valid ?? '-'}`,
+    `validation_reason=${diagnosticToken(assessment?.reason)}`,
+    `trigger=${diagnosticToken(trigger)}`,
+    `budget_exhausted=${budgetExhausted}`,
+    'cached_error=false',
+    `external_started=${externalStarted}`,
     `status_trail=${trail}`,
     `location=${sanitizeUrlForLog(location)}`,
     `content_type=${sanitizeHeaderForLog(contentType)}`,
@@ -724,7 +787,7 @@ function sanitizeHeaders(raw) {
 }
 
 function isBlockedStatus(response) {
-  if ((response.headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge') return true;
+  if (hasChallengeHeader(response.headers)) return true;
   if (response.status === 403) return true;
   if (response.status === 503) {
     const server = (response.headers.get('server') ?? '').toLowerCase();
@@ -734,20 +797,21 @@ function isBlockedStatus(response) {
 }
 
 async function inspectBlockedResponse(response, options = {}) {
-  const cfMitigated = (response.headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
   if (NULL_BODY_STATUSES.has(response.status) || response.status === 404) {
     return { blocked: false, response };
   }
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   const isHtmlLike = !contentType || contentType.includes('text/html') || contentType.includes('application/xhtml');
   if (response.status === 200) {
-    if (!isHtmlLike && !cfMitigated && typeof options.validate !== 'function') return { blocked: false, response };
+    if (hasChallengeHeader(response.headers)) return { blocked: true, response };
+    if (!isHtmlLike && !options.validate && !options.classifyPage) return { blocked: false, response };
     const buffer = await readResponseBytes(response);
     const text = stripUtf8Bom(buffer.toString('utf8'));
-    const rebuilt = new Response(buffer, { status: response.status, headers: sanitizeHeaders(response.headers) });
-    const validated = checkValidate(text, options);
-    if (validated === true) return { blocked: false, response: rebuilt };
-    if (cfMitigated || looksLikeChallengeHtml(text)) return { blocked: true, response: rebuilt };
+    const meta = collectionPage(response);
+    const assessment = meta.assessment ?? assessPage(text, options, meta.url);
+    const rebuilt = pageResponse(buffer, { status: response.status, headers: sanitizeHeaders(response.headers) }, { ...meta, assessment });
+    if (assessment.valid === true) return { blocked: false, response: rebuilt };
+    if (looksLikeChallengeHtml(text)) return { blocked: true, response: rebuilt };
     return { blocked: false, response: rebuilt };
   }
   if (isBlockedStatus(response)) return { blocked: true, response };
@@ -814,6 +878,11 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
       navFailure: extra.navFailure ?? null,
       durationMs: started ? Date.now() - started : 0,
       pageMs: pageMs ?? null,
+      requestId: options?.requestId,
+      attempt: options?.attempt,
+      assessment: extra.assessment,
+      trigger: extra.trigger,
+      externalStarted: true,
     });
     if (level === 'warn') log.warn(msg);
     else log.debug(msg);
@@ -824,7 +893,8 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
     throw new EngineError('FlareSolverr 没有返回有效的页面结果。', { reason: 'engine_response_error', stage: 'solution_missing' });
   }
 
-  const finalUrl = typeof solution.url === 'string' && solution.url ? solution.url : requestedUrl;
+  const observedUrl = typeof solution.url === 'string' && solution.url ? solution.url : null;
+  const finalUrl = observedUrl ?? requestedUrl;
   if (!isSameOriginSolution(solution, requestedUrl)) {
     emitLog('warn', 'redirect_blocked', 'cross_origin_redirect', { status: Number.isInteger(solution.status) ? solution.status : null, finalUrl });
     throw new EngineError('FlareSolverr 响应发生了跨域重定向，已拦截。', {
@@ -843,7 +913,7 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
   const headers = sanitizeHeaders(solution.headers);
   const contentType = headers.get('content-type');
   const retryAfter = parseRetryAfterSeconds(headers.get('retry-after'));
-  const cfMitigated = (headers.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
+  const cfMitigated = hasChallengeHeader(headers);
 
   if (NULL_BODY_STATUSES.has(status)) {
     emitLog('debug', 'ok', 'null_body_ok', { status, contentType, finalUrl });
@@ -858,13 +928,14 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
   const body = Buffer.from(cleanedText, 'utf8');
 
   if (status === 200) {
-    const validated = checkValidate(cleanedText, options);
-    if (validated === true) {
-      emitLog('debug', 'ok', 'extracted_ok', { status, contentType, finalUrl });
-      return new Response(body, { status, headers });
+    const assessment = assessPage(cleanedText, options, observedUrl);
+    if (assessment.valid === true && !cfMitigated) {
+      emitLog('debug', 'ok', 'extracted_ok', { status, contentType, finalUrl, assessment });
+      return pageResponse(body, { status, headers }, { url: observedUrl, assessment, externalStarted: true });
     }
-    if (cfMitigated || looksLikeChallengeHtml(cleanedText)) {
-      emitLog('warn', 'access_challenge', 'final_classification', { status, contentType, finalUrl });
+    const trigger = challengeCause(cfMitigated, cleanedText);
+    if (trigger) {
+      emitLog('warn', 'access_challenge', 'final_classification', { status, contentType, finalUrl, assessment: { type: 'challenge', valid: false }, trigger });
       throw new EngineError('站点触发了访问验证，请稍后重试。', {
         reason: 'access_challenge',
         httpStatus: status,
@@ -876,8 +947,10 @@ function buildResponseFromSolution(solution, requestedUrl, options, { sourceId, 
       emitLog('warn', 'engine_response_error', 'invalid_body', { status, contentType, finalUrl });
       throw new EngineError('FlareSolverr 没有返回有效的页面内容。', { reason: 'engine_response_error', httpStatus: status, stage: 'invalid_body' });
     }
-    emitLog('debug', 'unvalidated_200', 'final_classification', { status, contentType, finalUrl });
-    return new Response(body, { status, headers });
+    emitLog(assessment.terminal ? 'warn' : 'debug', 'unvalidated_200', 'final_classification', {
+      status, contentType, finalUrl, assessment, trigger: assessment.reason,
+    });
+    return pageResponse(body, { status, headers }, { url: observedUrl, assessment, externalStarted: true });
   }
 
   if (cfMitigated || ((status === 403 || status === 503 || status === 429) && looksLikeChallengeHtml(cleanedText))) {
@@ -906,10 +979,13 @@ async function connectCdp(config, connectSignal, connectDeadline) {
 
 async function inContextFetch(page, url, options, { signal, deadline, started, connectMs, sourceId, logger }) {
   const pageStarted = Date.now();
+  let externalStarted = false;
   function logResult(code, extra) {
     const line = formatOutcomeLog({
       engine: 'cdp', sourceId, finalUrl: url, code, connectMs,
       durationMs: Date.now() - started, pageMs: Date.now() - pageStarted,
+      requestId: options?.requestId, attempt: options?.attempt, externalStarted,
+      budgetExhausted: Date.now() >= deadline || signal.reason?.name === 'TimeoutError',
       ...extra,
     });
     if (code === 'ok') logger.debug(line);
@@ -957,6 +1033,7 @@ async function inContextFetch(page, url, options, { signal, deadline, started, c
     }
 
     const fetchRemaining = Math.max(1, deadline - Date.now());
+    externalStarted = true;
     const evalOutcome = await raceWithControls(
       page.evaluate(async ({ url, headers, referrer, redirect, limit, timeoutMs }) => {
         const controller = new AbortController();
@@ -1058,12 +1135,17 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
   const navResponses = [];
   const navResponseEvent = createEvent();
   const navFailedEvent = createEvent();
+  const documentCommitted = createEvent();
   const oversizeEvent = createEvent();
   const unsafeRedirectEvent = createEvent();
   const backgroundTasks = new Set();
+  const documents = new Map();
+  const documentRequests = new Map();
 
   let mainFrameId = null;
   let docRequestId = null;
+  let activeDocument = null;
+  let committedLoaderId = null;
   let receivedBytes = 0;
   let pendingRedirect = null;
   let navFailedReason = null;
@@ -1085,7 +1167,33 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     return wrapped;
   }
 
-  function recordStatusEvent({ source, status, eventUrl, location, contentType }) {
+  function documentFor(response) {
+    for (const document of documents.values()) if (document.response === response) return document;
+    for (const document of documents.values()) {
+      if (!document.response && document.url === response.url() && document.status === response.status()) {
+        document.response = response;
+        return document;
+      }
+    }
+    return null;
+  }
+
+  function rememberDocumentResponse(requestId, url, status) {
+    const document = documentRequests.get(requestId);
+    if (document && !document.response) {
+      document.url = url;
+      document.status = status;
+    }
+    return document;
+  }
+
+  const onFrameNavigated = ({ frame }) => {
+    if (frame.id !== mainFrameId) return;
+    committedLoaderId = frame.loaderId;
+    documentCommitted.set();
+  };
+
+  function recordStatusEvent({ source, status, eventUrl, location, contentType, navSeq = activeDocument?.seq }) {
     if (Number.isInteger(status)) {
       diagState.status = status;
       const token = `${source}:${status}`;
@@ -1099,7 +1207,8 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     diagState.location = location ?? null;
     diagState.contentType = contentType ?? null;
     log.debug(
-      `[engine=cdp] nav_event source=${sourceId ?? '-'} kind=${source} status=${status ?? '-'} `
+      `[engine=cdp] nav_event source=${sourceId ?? '-'} request_id=${diagnosticToken(options?.requestId)} `
+      + `nav_seq=${navSeq ?? '-'} kind=${source} status=${status ?? '-'} `
       + `location=${sanitizeUrlForLog(location)} content_type=${sanitizeHeaderForLog(contentType)} `
       + `url=${sanitizeUrlForLog(eventUrl)}`,
     );
@@ -1116,6 +1225,9 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     navFailure = undefined,
     hop = undefined,
     useStateMeta = true,
+    navSeq = activeDocument?.seq,
+    assessment,
+    trigger,
   }) {
     const msg = formatOutcomeLog({
       engine: 'cdp',
@@ -1132,6 +1244,13 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       durationMs: Date.now() - started,
       connectMs,
       pageMs: Date.now() - pageStarted,
+      requestId: options?.requestId,
+      attempt: options?.attempt,
+      navSeq,
+      assessment,
+      trigger,
+      budgetExhausted: remainingMs() <= 0 || signal.reason?.name === 'TimeoutError',
+      externalStarted: activeDocument !== null,
     });
     if (level === 'warn') log.warn(msg);
     else log.debug(msg);
@@ -1179,20 +1298,21 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     const contentType = getHeaderCaseInsensitive(rawHeaders, 'content-type');
     const respUrl = resp.url();
     const isRedirect = isHttpRedirectResponse({ status, location, request: req, headers: rawHeaders });
+    const document = isRedirect ? null : documentFor(resp);
     recordStatusEvent({
       source: isRedirect ? 'redirect' : 'response',
       status,
       eventUrl: respUrl,
       location,
       contentType,
+      navSeq: document?.seq,
     });
-    if (isRedirect) {
-      pendingRedirect = { status, url: respUrl, location, contentType, request: req };
-      return;
+    if (isRedirect) return;
+    if (document === activeDocument || (!document && (!activeDocument || activeDocument.requestUrl === respUrl))) {
+      pendingRedirect = null;
+      navFailedEvent.clear();
+      navFailedReason = null;
     }
-    pendingRedirect = null;
-    navFailedEvent.clear();
-    navFailedReason = null;
     navResponses.push(resp);
     navResponseEvent.set();
   };
@@ -1201,6 +1321,7 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     if (!req) return;
     try { if (!req.isNavigationRequest()) return; } catch { return; }
     if (!isMainFrameRequest(req, { failClosed: false })) return;
+    if (activeDocument?.requestUrl && activeDocument.requestUrl !== req.url()) return;
     let rawFailure = null;
     try { rawFailure = req.failure(); } catch {}
     const reason = sanitizeNavErrorForLog(rawFailure);
@@ -1229,6 +1350,7 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     page.off('response', onResponse);
     page.off('requestfailed', onRequestFailed);
     if (cdp) {
+      cdp.off('Page.frameNavigated', onFrameNavigated);
       if (onFetchPaused) cdp.off('Fetch.requestPaused', onFetchPaused);
       if (onRequestWillBeSent) cdp.off('Network.requestWillBeSent', onRequestWillBeSent);
       if (onResponseReceived) cdp.off('Network.responseReceived', onResponseReceived);
@@ -1272,6 +1394,8 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
     }).catch(() => cdp.send('Network.enable')));
     const tree = await setup(cdp.send('Page.getFrameTree'));
     mainFrameId = tree.frameTree.frame.id;
+    cdp.on('Page.frameNavigated', onFrameNavigated);
+    await setup(cdp.send('Page.enable'));
 
     onFetchPaused = params => {
       const reqId = params?.requestId;
@@ -1282,16 +1406,18 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       const location = getHeaderCaseInsensitive(params.responseHeaders, 'location');
       const contentType = getHeaderCaseInsensitive(params.responseHeaders, 'content-type');
       const contentLengthRaw = getHeaderCaseInsensitive(params.responseHeaders, 'content-length');
+      const document = isMain ? documentRequests.get(params.networkId) : null;
+      const currentMain = isMain && (!document || document === activeDocument);
 
       let failReason = null;
       if (REDIRECT_STATUSES.has(statusCode) && location) {
         const nextUrl = URL.parse(location, originUrl);
         if (!nextUrl || !isRouteAllowed(targetOrigin, nextUrl.href, { isNav: true, isMainFrame: isMain })) {
-          if (isMain) unsafeRedirectEvent.set();
+          if (currentMain) unsafeRedirectEvent.set();
           failReason = 'BlockedByClient';
         }
       }
-      if (!failReason && isMain && contentLengthRaw) {
+      if (!failReason && currentMain && contentLengthRaw) {
         const declared = Number(contentLengthRaw);
         if (Number.isFinite(declared) && declared > maxImageSize) {
           oversizeEvent.set();
@@ -1299,14 +1425,17 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
         }
       }
       if (isMain) {
+        const redirecting = REDIRECT_STATUSES.has(statusCode) && location;
+        if (!redirecting) rememberDocumentResponse(params.networkId, originUrl, statusCode);
         recordStatusEvent({
           source: 'cdp_fetch',
           status: statusCode || null,
           eventUrl: originUrl,
           location,
           contentType,
+          navSeq: document?.seq,
         });
-        if (!failReason && REDIRECT_STATUSES.has(statusCode) && location) {
+        if (!failReason && redirecting && currentMain) {
           pendingRedirect = { status: statusCode, url: originUrl, location, contentType, request: null };
         }
       }
@@ -1323,6 +1452,22 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       const reqId = params.requestId;
       const targetHop = params.request?.url || '';
       const redirResp = params.redirectResponse;
+      if (params.loaderId) {
+        let document = documents.get(params.loaderId);
+        if (!document) {
+          document = { loaderId: params.loaderId, seq: documents.size + 1 };
+          documents.set(params.loaderId, document);
+        }
+        documentRequests.set(reqId, document);
+        document.requestUrl = targetHop;
+        if (activeDocument?.seq > document.seq) return;
+        if (document !== activeDocument) {
+          activeDocument = document;
+          pendingRedirect = null;
+          navFailedEvent.clear();
+          navFailedReason = null;
+        }
+      }
       if (redirResp) {
         if (targetHop && !isRouteAllowed(targetOrigin, targetHop, { isNav: true, isMainFrame: true })) {
           unsafeRedirectEvent.set();
@@ -1359,6 +1504,8 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       if (!isMainCdpFrame(params)) return;
       const reqId = params.requestId;
       if (params.type !== 'Document' && (docRequestId === null || reqId !== docRequestId)) return;
+      const document = rememberDocumentResponse(reqId, params.response?.url, params.response?.status);
+      if (document && document !== activeDocument) return;
       if (docRequestId !== reqId) {
         docRequestId = reqId;
         receivedBytes = 0;
@@ -1804,9 +1951,11 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       return null;
     }
 
-    async function readDomSnapshot(statusCode, cfMitigated) {
+    async function readDomSnapshot(response, cfMitigated) {
+      const statusCode = response.status();
+      const document = documentFor(response);
       const rem = remainingMs();
-      if (rem <= 50 || signal?.aborted) return { acceptedHtml: null, domHtml: null };
+      if (!document || document !== activeDocument || document.loaderId !== committedLoaderId || rem <= 50 || signal.aborted) return null;
       const outcome = await raceWithControls(
         page.evaluate(limit => {
           const root = document.documentElement;
@@ -1833,7 +1982,7 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
           }
           const html = doctype + (root?.outerHTML ?? '');
           if (html.length > limit || new Blob([html]).size > limit) return { tooLarge: true };
-          return { html };
+          return { html, ready: document.readyState !== 'loading' };
         }, maxImageSize),
         { timeoutMs: Math.min(2000, Math.max(50, rem)), signal },
       );
@@ -1842,120 +1991,100 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       if (signal.aborted && signal.reason?.name !== 'TimeoutError') {
         throwTimeoutOrAbort('dom_snapshot', signal.reason, statusCode);
       }
+      if (document.loaderId !== committedLoaderId || document !== activeDocument) return null;
       if (outcome.ok && outcome.value?.tooLarge) throwOversize('dom_snapshot', statusCode);
-      if (!outcome.ok || !outcome.value?.html) {
-        return { acceptedHtml: null, domHtml: null };
-      }
-      const domHtml = outcome.value.html;
-      if (statusCode === 200) {
-        const validated = checkValidate(domHtml, options);
-        const accepted = validated !== null
-          ? validated
-          : (!cfMitigated && !looksLikeChallengeHtml(domHtml) && !hasClientRedirectCue(domHtml) && !hasAsyncLoadingShell(domHtml));
-        if (accepted) return { acceptedHtml: Buffer.from(domHtml, 'utf8'), domHtml };
-      }
-      return { acceptedHtml: null, domHtml };
+      if (!outcome.ok || !outcome.value?.html) return null;
+      const html = outcome.value.html;
+      const assessment = statusCode === 200 ? assessPage(html, options, response.url()) : null;
+      const accepted = assessment && isRawBodyAccepted(statusCode, 'text/html', html, cfMitigated, assessment);
+      return { html, assessment, accepted, ready: outcome.value.ready };
     }
 
-    async function awaitDynamicSettle(rawText, { statusCode, cfMitigated }) {
+    async function awaitDynamicSettle(response, rawText, rawAssessment, cfMitigated) {
+      const statusCode = response.status();
       navResponseEvent.clear();
       let candidate = takeNextResponse();
-      if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
+      if (candidate) return { nextResponse: candidate };
 
-      let lastDomHtml = null;
-      let lifecycleTimedOut = false;
-      let cueText = rawText;
-      if (!cueText && statusCode !== 200) {
-        const snap = await readDomSnapshot(statusCode, cfMitigated);
-        if (snap.domHtml) {
-          lastDomHtml = snap.domHtml;
-          cueText = snap.domHtml;
-        }
-      }
-
-      const hasRedirectCue = hasClientRedirectCue(cueText);
-      const hasScript = /<script\b/iu.test(cueText.slice(0, 65536));
-      const isLoadingShell = hasAsyncLoadingShell(cueText);
-      const isTransitional = hasRedirectCue
-        || ((hasScript || hasRedirectCue) && (cfMitigated || looksLikeChallengeHtml(cueText)))
-        || (statusCode === 200 && isLoadingShell);
+      let snapshot = null;
+      let document = documentFor(response);
+      const currentSnapshot = () => document?.loaderId === committedLoaderId && document === activeDocument ? snapshot : null;
+      const replacementStarted = () => document && activeDocument?.seq > document.seq;
+      const isTransitional = () => {
+        const text = currentSnapshot()?.html ?? rawText;
+        return hasClientRedirectCue(text)
+          || (statusCode === 200 && hasAsyncLoadingShell(text))
+          || (/<script\b/iu.test(text.slice(0, 65536)) && challengeCause(cfMitigated, text));
+      };
 
       async function raceWait(workPromise, budgetMs) {
-        if (budgetMs <= 50) return;
+        if (budgetMs <= 0) return false;
         const outcome = await raceWithControls(workPromise, {
           timeoutMs: budgetMs,
           signal,
-          events: { nav: navResponseEvent, fail: navFailedEvent, oversize: oversizeEvent, unsafeRedirect: unsafeRedirectEvent },
+          events: { nav: navResponseEvent, commit: documentCommitted, fail: navFailedEvent, oversize: oversizeEvent, unsafeRedirect: unsafeRedirectEvent },
         });
         if (unsafeRedirectEvent.isSet()) throwRedirectBlocked('dynamic_settle', diagState.status);
         if (oversizeEvent.isSet() || receivedBytes > maxImageSize) throwOversize('dynamic_settle', diagState.status);
         if (outcome.kind === 'abort' && outcome.reason?.name !== 'TimeoutError') {
           throwTimeoutOrAbort('dynamic_settle', outcome.reason, statusCode);
         }
-        if (workPromise && (outcome.kind === 'timeout' || outcome.kind === 'abort' || isTimeoutErrorLike(outcome.error))) {
-          lifecycleTimedOut = true;
-        }
+        return outcome.kind === 'timeout' || outcome.kind === 'abort' || isTimeoutErrorLike(outcome.error);
       }
 
-      // Stage 1: Finish normal page `load` within remaining total budget.
+      documentCommitted.clear();
+      if (document && document.loaderId !== committedLoaderId && !signal.aborted) {
+        await raceWait(null, remainingMs());
+        candidate = takeNextResponse();
+        if (candidate) return { nextResponse: candidate };
+      }
+      documentCommitted.clear();
+      if (rawAssessment.terminal && !challengeCause(cfMitigated, rawText)
+          && (!document || (document === activeDocument && document.loaderId === committedLoaderId)) && !pendingRedirect) return { terminal: true };
+
+      // Check the committed document before waiting for background subresources.
+      async function observe() {
+        const next = await readDomSnapshot(response, cfMitigated);
+        document ??= documentFor(response);
+        if (next?.ready || next?.assessment?.valid === true) snapshot = next;
+        const newer = takeNextResponse();
+        if (newer) return { nextResponse: newer };
+        const current = currentSnapshot();
+        if (current?.accepted || (current?.assessment?.terminal && !challengeCause(cfMitigated, current.html))) {
+          return { snapshot: current, terminal: Boolean(current.assessment.terminal) };
+        }
+        return null;
+      }
+
+      let result = await observe();
+      if (result) return result;
+      let lifecycleTimedOut = false;
       const loadBudget = remainingMs();
-      if (loadBudget > 50 && !signal?.aborted) {
-        await raceWait(page.waitForLoadState('load', { timeout: Math.max(200, loadBudget) }), loadBudget);
-        candidate = takeNextResponse();
-        if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
-        if (navFailedEvent.isSet() && pendingRedirect) return { nextResponse: null, domAccepted: null, lastDomHtml };
-        if (!pendingRedirect) {
-          const snap = await readDomSnapshot(statusCode, cfMitigated);
-          if (snap.domHtml) lastDomHtml = snap.domHtml;
-          if (snap.acceptedHtml) return { nextResponse: null, domAccepted: snap.acceptedHtml, lastDomHtml };
-        }
+      if (loadBudget > 50 && !signal.aborted && !pendingRedirect) {
+        lifecycleTimedOut = await raceWait(page.waitForLoadState('load', { timeout: loadBudget }), loadBudget);
+        result = await observe();
+        if (result) return result;
       }
 
-      // Stage 2: For scripted pages, allow normal `networkidle` settle for async XHR/fetch & timers.
-      if (hasScript && !pendingRedirect && !signal?.aborted) {
-        const idleBudget = remainingMs();
-        if (idleBudget > 50) {
-          await raceWait(page.waitForLoadState('networkidle', { timeout: Math.max(200, idleBudget) }), idleBudget);
-          candidate = takeNextResponse();
-          if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
-          if (navFailedEvent.isSet() && pendingRedirect) return { nextResponse: null, domAccepted: null, lastDomHtml };
-          if (!pendingRedirect) {
-            const snap = await readDomSnapshot(statusCode, cfMitigated);
-            if (snap.domHtml) lastDomHtml = snap.domHtml;
-            if (snap.acceptedHtml) return { nextResponse: null, domAccepted: snap.acceptedHtml, lastDomHtml };
-          }
-        }
-      }
-
-      // Stage 3: For transitional pages (client redirect, scripted challenge, loading shell, or in-flight 3xx),
-      // keep observing until a new navigation response or valid DOM arrives, a redirect fails, or deadline ends.
-      while ((isTransitional || pendingRedirect) && !signal?.aborted) {
-        const rem = remainingMs();
-        if (rem <= 50) break;
-        if (navFailedEvent.isSet()) break;
+      // Only evidence of an unfinished transition keeps the request alive after load.
+      while ((isTransitional() || pendingRedirect || replacementStarted())
+          && !signal.aborted && remainingMs() > 50 && !navFailedEvent.isSet()) {
         navResponseEvent.clear();
+        documentCommitted.clear();
         candidate = takeNextResponse();
-        if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
-        const step = Math.min(LIFECYCLE_POLL_MS, rem);
-        await raceWait(null, step);
-        candidate = takeNextResponse();
-        if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
-        if (navFailedEvent.isSet()) break;
-        if (statusCode === 200 && !pendingRedirect) {
-          const snap = await readDomSnapshot(statusCode, cfMitigated);
-          if (snap.domHtml) lastDomHtml = snap.domHtml;
-          if (snap.acceptedHtml) return { nextResponse: null, domAccepted: snap.acceptedHtml, lastDomHtml };
-        }
+        if (candidate) return { nextResponse: candidate };
+        await raceWait(null, Math.min(LIFECYCLE_POLL_MS, remainingMs()));
+        result = await observe();
+        if (result) return result;
       }
-
       candidate = takeNextResponse();
-      if (candidate) return { nextResponse: candidate, domAccepted: null, lastDomHtml: null };
-      if (lastDomHtml === null && !pendingRedirect) {
-        const snap = await readDomSnapshot(statusCode, cfMitigated);
-        if (snap.domHtml) lastDomHtml = snap.domHtml;
-        if (snap.acceptedHtml) return { nextResponse: null, domAccepted: snap.acceptedHtml, lastDomHtml };
-      }
-      return { nextResponse: null, domAccepted: null, lastDomHtml, lifecycleTimedOut };
+      if (candidate) return { nextResponse: candidate };
+      if (signal.aborted && signal.reason?.name !== 'TimeoutError') throwTimeoutOrAbort('dynamic_settle', signal.reason, statusCode);
+      return {
+        snapshot: currentSnapshot(),
+        replacementStarted: replacementStarted(),
+        lifecycleTimedOut: lifecycleTimedOut || (isTransitional() && remainingMs() <= 50),
+      };
     }
 
     let currentResponse = initialResponse;
@@ -1969,19 +2098,21 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       }
 
       const { status, headers: respHeaders, body, location, contentType, isRedirect, finalUrl } = checked;
+      const navSeq = documentFor(currentResponse)?.seq;
       const retryAfter = parseRetryAfterSeconds(respHeaders.get('retry-after'));
-      const cfMitigated = (respHeaders.get('cf-mitigated') ?? '').trim().toLowerCase() === 'challenge';
+      const cfMitigated = hasChallengeHeader(respHeaders);
       if (body === null && NULL_BODY_STATUSES.has(status)) {
         logOutcome({ level: 'debug', code: 'ok', stage: 'null_body_ok', status, location, contentType, finalUrl, hop, useStateMeta: false });
         return new Response(null, { status, headers: respHeaders });
       }
 
       const rawText = Buffer.isBuffer(body) ? stripUtf8Bom(body.toString('utf8')) : '';
+      const rawAssessment = status === 200 ? assessPage(rawText, options, finalUrl) : { type: 'http_error', valid: null };
 
       // Valid business data on HTTP 200 succeeds immediately, preserving raw HTML bytes.
-      if (isRawBodyAccepted(status, contentType, rawText, cfMitigated, options)) {
-        logOutcome({ level: 'debug', code: 'ok', stage: 'extracted_ok', status, location, contentType, finalUrl, hop, useStateMeta: false });
-        return new Response(body, { status, headers: respHeaders });
+      if (isRawBodyAccepted(status, contentType, rawText, cfMitigated, rawAssessment)) {
+        logOutcome({ level: 'debug', code: 'ok', stage: 'extracted_ok', status, location, contentType, finalUrl, hop, navSeq, assessment: rawAssessment, useStateMeta: false });
+        return pageResponse(body, { status, headers: respHeaders }, { url: finalUrl, assessment: rawAssessment, navSeq, externalStarted: true });
       }
 
       // Wait for an in-flight HTTP 3xx redirect target instead of classifying the intermediate hop as terminal.
@@ -2000,22 +2131,26 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
       }
 
       // Observe normal browser lifecycle for HTML documents (including transitional challenges & async shells).
-      let lastDomHtml = null;
+      let snapshot = null;
+      let terminal = false;
       let lifecycleTimedOut = false;
       const isHtmlDoc = !isRedirect && (looksLikeHtmlText(rawText) || Boolean(contentType && /html/iu.test(contentType)));
       if (isHtmlDoc) {
-        const settled = await awaitDynamicSettle(rawText, { statusCode: status, cfMitigated });
+        const settled = await awaitDynamicSettle(currentResponse, rawText, rawAssessment, cfMitigated);
         if (settled.nextResponse) {
           if (hop === MAX_NAV_HOPS) break;
           seenResponses.add(settled.nextResponse);
           currentResponse = settled.nextResponse;
           continue;
         }
-        if (settled.domAccepted) {
-          logOutcome({ level: 'debug', code: 'ok', stage: 'dom_extracted_ok', status, location, contentType, finalUrl, hop, useStateMeta: false });
-          return new Response(settled.domAccepted, { status, headers: respHeaders });
+        snapshot = settled.snapshot;
+        terminal = settled.terminal;
+        if (snapshot?.accepted) {
+          logOutcome({ level: 'debug', code: 'ok', stage: 'dom_extracted_ok', status, location, contentType, finalUrl, hop, navSeq, assessment: snapshot.assessment, useStateMeta: false });
+          return pageResponse(Buffer.from(snapshot.html, 'utf8'), { status, headers: respHeaders }, {
+            url: finalUrl, assessment: snapshot.assessment, navSeq, externalStarted: true,
+          });
         }
-        lastDomHtml = settled.lastDomHtml;
         lifecycleTimedOut = settled.lifecycleTimedOut;
 
         if (pendingRedirect) {
@@ -2044,10 +2179,20 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
           }
           throwRedirectFailure('redirect_nav_failed');
         }
+        if (settled.replacementStarted) {
+          if (signal.aborted || remainingMs() <= 50) throwTimeoutOrAbort('navigation_wait_timeout', signal.reason);
+          if (navFailedEvent.isSet()) {
+            logOutcome({ code: 'cdp_nav_failed', stage: 'replacement_navigation', trigger: 'navigation_failed' });
+            throw new EngineError('CloakBrowser 页面导航失败，请检查目标站点或网络状态。', {
+              reason: 'cdp_connect_failed', stage: 'replacement_navigation',
+            });
+          }
+        }
       }
 
       // Final classification after normal browser lifecycle finished without producing valid data.
-      if (cfMitigated || looksLikeChallengeHtml(rawText) || (lastDomHtml && looksLikeChallengeHtml(lastDomHtml))) {
+      const trigger = challengeCause(cfMitigated, snapshot?.html ?? rawText);
+      if (trigger) {
         logOutcome({
           level: 'warn',
           code: 'access_challenge',
@@ -2057,6 +2202,9 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
           contentType,
           finalUrl,
           hop,
+          navSeq,
+          assessment: { type: 'challenge', valid: false, reason: 'validation_failed' },
+          trigger,
           useStateMeta: false,
         });
         throw new EngineError('站点触发了访问验证，请稍后重试。', {
@@ -2077,30 +2225,37 @@ async function navigateRead(page, url, options, { signal, deadline, started, con
           contentType,
           finalUrl,
           hop,
+          navSeq,
+          assessment: rawAssessment,
+          trigger: 'http_status',
           useStateMeta: false,
         });
         return new Response(body, { status, headers: respHeaders });
       }
 
-      if (lifecycleTimedOut || ((remainingMs() <= 50 || signal.aborted)
-          && (hasClientRedirectCue(rawText) || hasAsyncLoadingShell(rawText)))) {
+      if (!terminal && (lifecycleTimedOut || signal.aborted || remainingMs() <= 0)) {
         throwTimeoutOrAbort('dynamic_settle_timeout', signal?.reason, status);
       }
 
       // Non-challenge HTTP 200 HTML whose lifecycle finished cleanly (e.g., site error page):
       // return final HTTP 200 response so the adapter reports an accurate parse failure.
+      const assessment = snapshot?.assessment ?? rawAssessment;
       logOutcome({
-        level: 'debug',
-        code: 'unvalidated_200',
+        level: terminal || options?.classifyPage ? 'warn' : 'debug',
+        code: terminal ? 'business_terminal' : 'unvalidated_200',
         stage: 'final_classification',
         status,
         location,
         contentType,
         finalUrl,
         hop,
+        navSeq,
+        assessment,
+        trigger: assessment.reason,
         useStateMeta: false,
       });
-      return new Response(body, { status, headers: respHeaders });
+      const finalBody = terminal && snapshot ? Buffer.from(snapshot.html, 'utf8') : body;
+      return pageResponse(finalBody, { status, headers: respHeaders }, { url: finalUrl, assessment, navSeq, externalStarted: true });
     }
 
     logOutcome({ level: 'warn', code: 'redirect_loop', stage: 'hop_limit' });
@@ -2217,7 +2372,7 @@ export function collectionEngines(readConfig, hooks = {}) {
   async function cdpFetch(sourceId, config, url, options) {
     if (!config.cdp) throw new EngineError('尚未配置 CloakBrowser（CDP）服务地址。', { reason: 'engine_not_configured' });
     const started = Date.now();
-    const budgetMs = config.totalSeconds * 1000;
+    const budgetMs = Math.max(1, Math.min(config.totalSeconds * 1000, (options?.deadline ?? Infinity) - started));
     const timeoutSignal = AbortSignal.timeout(budgetMs);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
     const deadline = started + budgetMs;
@@ -2238,6 +2393,9 @@ export function collectionEngines(readConfig, hooks = {}) {
             stage: 'connect',
             finalUrl: url,
             navFailure: error,
+            requestId: options?.requestId,
+            attempt: options?.attempt,
+            budgetExhausted: Date.now() >= deadline || signal.reason?.name === 'TimeoutError',
             durationMs: Date.now() - started,
             connectMs: Date.now() - connectStarted,
           }));
@@ -2275,6 +2433,9 @@ export function collectionEngines(readConfig, hooks = {}) {
             stage: 'new_page',
             finalUrl: url,
             navFailure: error,
+            requestId: options?.requestId,
+            attempt: options?.attempt,
+            budgetExhausted: Date.now() >= deadline || signal.reason?.name === 'TimeoutError',
             durationMs: Date.now() - started,
             connectMs,
           }));
@@ -2321,6 +2482,7 @@ export function collectionEngines(readConfig, hooks = {}) {
         logger.warn(formatOutcomeLog({
           engine: 'cdp', sourceId, code: 'page_load_timeout', stage: 'queue',
           finalUrl: url, durationMs: Date.now() - started,
+          requestId: options?.requestId, attempt: options?.attempt, budgetExhausted: true,
         }));
         throw new EngineError('等待 CloakBrowser 可用页面超时。', { cause: error, reason: 'page_load_timeout', stage: 'queue' });
       }
@@ -2362,11 +2524,12 @@ export function collectionEngines(readConfig, hooks = {}) {
     return creating;
   }
 
-  async function solveWithFlare(sourceId, config, targetUrl, { returnOnlyCookies = false } = {}, signal, deadline) {
+  async function solveWithFlare(sourceId, config, targetUrl, { returnOnlyCookies = false } = {}, signal, deadline, options) {
     const started = Date.now();
     return flareLimit.run(signal, async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         let sessionId;
+        let externalStarted = false;
         try {
           sessionId = await ensureFlareSession(sourceId, config, signal);
           const remaining = deadline - Date.now();
@@ -2382,6 +2545,7 @@ export function collectionEngines(readConfig, hooks = {}) {
             payload.session_ttl_minutes = config.flareSessionTtlMinutes;
           }
           const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(remaining, maxTimeout + 10_000))]);
+          externalStarted = true;
           const data = await callFlareV1(config.flare, payload, requestSignal);
           const solution = data.solution;
           const startTs = data.startTimestamp;
@@ -2417,6 +2581,8 @@ export function collectionEngines(readConfig, hooks = {}) {
             finalUrl: targetUrl,
             navFailure: error,
             durationMs: Date.now() - started,
+            requestId: options?.requestId, attempt: options?.attempt, externalStarted,
+            budgetExhausted: Date.now() >= deadline || signal.reason?.name === 'TimeoutError',
           }));
           throw error;
         }
@@ -2425,14 +2591,14 @@ export function collectionEngines(readConfig, hooks = {}) {
   }
 
   async function directWithCookies(url, options, cached, signal) {
-    const { binary: _binary, validate: _validate, ...fetchOptions } = options ?? {};
+    const { binary: _binary, validate: _validate, classifyPage: _classify, requestId: _id, attempt: _attempt, deadline: _deadline, ...fetchOptions } = options ?? {};
     const headers = withCachedCredentials(url, fetchOptions, cached);
     return fetch(url, { ...fetchOptions, headers, redirect: fetchOptions.redirect ?? 'error', signal });
   }
 
   async function flareFetch(sourceId, config, url, options) {
     if (!config.flare) throw new EngineError('尚未配置 FlareSolverr 服务地址。', { reason: 'engine_not_configured' });
-    const budgetMs = (config.flareTimeoutSeconds + 15) * 1000;
+    const budgetMs = Math.max(1, Math.min((config.flareTimeoutSeconds + 15) * 1000, (options?.deadline ?? Infinity) - Date.now()));
     const deadline = Date.now() + budgetMs;
     const timeout = AbortSignal.timeout(budgetMs);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -2445,12 +2611,12 @@ export function collectionEngines(readConfig, hooks = {}) {
 
     if (subresource) {
       if (!flareCookies.has(origin)) {
-        await solveWithFlare(sourceId, config, sameOriginReferer ?? `${origin}/`, { returnOnlyCookies: true }, signal, deadline);
+        await solveWithFlare(sourceId, config, sameOriginReferer ?? `${origin}/`, { returnOnlyCookies: true }, signal, deadline, options);
       }
       let response = await directWithCookies(url, options, flareCookies.get(origin), signal);
       if (isBlockedStatus(response)) {
         await response.body?.cancel();
-        await solveWithFlare(sourceId, config, sameOriginReferer ?? `${origin}/`, { returnOnlyCookies: true }, signal, deadline);
+        await solveWithFlare(sourceId, config, sameOriginReferer ?? `${origin}/`, { returnOnlyCookies: true }, signal, deadline, options);
         response = await directWithCookies(url, options, flareCookies.get(origin), signal);
       }
       return response;
@@ -2479,9 +2645,9 @@ export function collectionEngines(readConfig, hooks = {}) {
       }
     }
 
-    const { solution, started, pageMs } = await solveWithFlare(sourceId, config, url, { returnOnlyCookies: false }, signal, deadline);
+    const { solution, started, pageMs } = await solveWithFlare(sourceId, config, url, { returnOnlyCookies: false }, signal, deadline, options);
 
-    if (config.flareReuseCookies && sameOriginReferer && solution?.url && isSameOriginSolution(solution, url)) {
+    if (!options?.classifyPage && config.flareReuseCookies && sameOriginReferer && solution?.url && isSameOriginSolution(solution, url)) {
       const resolved = URL.parse(solution.url);
       const requested = new URL(url);
       if (resolved && resolved.origin === requested.origin && resolved.pathname !== requested.pathname && flareCookies.has(origin)) {
@@ -2503,7 +2669,7 @@ export function collectionEngines(readConfig, hooks = {}) {
   function runEngine(engine, sourceId, config, url, options) {
     if (engine === 'cdp') return cdpFetch(sourceId, config, url, options);
     if (engine === 'flare') return flareFetch(sourceId, config, url, options);
-    const { binary: _binary, validate: _validate, ...fetchOptions } = options ?? {};
+    const { binary: _binary, validate: _validate, classifyPage: _classify, requestId: _id, attempt: _attempt, deadline: _deadline, ...fetchOptions } = options ?? {};
     return fetch(url, fetchOptions);
   }
 
@@ -2545,16 +2711,37 @@ export function collectionEngines(readConfig, hooks = {}) {
     },
     fetcher(id) {
       return async (url, options = {}) => {
+        options = { requestId: randomBytes(8).toString('hex'), ...options };
         const config = readConfig();
         const primary = config.sources[id] ?? 'native';
         const fallback = config.fallbacks?.[id] ?? 'none';
         const hasFallback = fallback !== 'none' && fallback !== primary;
+        const keepFallback = ({ blocked, response }) => {
+          if (!blocked && response.ok && collectionPage(response).assessment?.valid !== false) {
+            stickyFallbacks.set(id, { engine: fallback, until: Date.now() + STICKY_FALLBACK_MS });
+          }
+          return response;
+        };
+        const exposePage = (response, engine) => {
+          if (options.classifyPage) {
+            responsePages.set(response, {
+              ...collectionPage(response),
+              repeat: async retry => {
+                const next = { ...options, ...retry };
+                const repeated = await runEngine(engine, id, config, url, next);
+                if (!hasFallback || engine !== fallback) return repeated;
+                return keepFallback(await inspectBlockedResponse(repeated, next));
+              },
+            });
+          }
+          return response;
+        };
         const lease = stickyFallbacks.get(id);
         if (hasFallback && lease && lease.engine === fallback && lease.until > Date.now()) {
-          return runEngine(fallback, id, config, url, options);
+          return exposePage(await runEngine(fallback, id, config, url, options), fallback);
         }
         if (!hasFallback) {
-          return runEngine(primary, id, config, url, options);
+          return exposePage(await runEngine(primary, id, config, url, options), primary);
         }
 
         const outerSignal = options.signal;
@@ -2570,7 +2757,7 @@ export function collectionEngines(readConfig, hooks = {}) {
         try {
           const primaryResponse = await runEngine(primary, id, config, url, primaryOptions);
           const inspected = await inspectBlockedResponse(primaryResponse, options);
-          if (!inspected.blocked) return inspected.response;
+          if (!inspected.blocked) return exposePage(inspected.response, primary);
           await inspected.response.body?.cancel();
         } catch (error) {
           if (outerSignal?.aborted) throw error;
@@ -2578,10 +2765,7 @@ export function collectionEngines(readConfig, hooks = {}) {
 
         const fallbackResponse = await runEngine(fallback, id, config, url, options);
         const inspected = await inspectBlockedResponse(fallbackResponse, options);
-        if (!inspected.blocked && inspected.response.ok) {
-          stickyFallbacks.set(id, { engine: fallback, until: Date.now() + STICKY_FALLBACK_MS });
-        }
-        return inspected.response;
+        return exposePage(keepFallback(inspected), fallback);
       };
     },
     timeout(id) {

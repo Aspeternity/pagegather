@@ -1,7 +1,8 @@
 import { load } from 'cheerio';
 import sanitize from 'sanitize-html';
+import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { EngineError, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
+import { EngineError, collectionPage, hasChallengeHeader, looksLikeChallengeHtml, parseRetryAfterSeconds, readResponseText } from '../collection-engines.mjs';
 
 const origin = 'https://www.99csw.com';
 const hosts = new Set(['www.99csw.com', '99csw.com', 'm.99csw.com']);
@@ -10,7 +11,18 @@ const chapterPath = /^\/book\/(\d+)\/(\d+)\.html?$/u;
 const chapterBlocks = 'div,p,section,h3,h4,hr,blockquote,figure,img';
 const hidden = 'acronym,bdo,big,cite,code,dfn,kbd,q,s,samp,strike,tt,u,var,script,style,noscript,iframe,.mask,[hidden],[aria-hidden="true"],#note_box';
 const unavailable = '书源暂不可访问。';
+const searchPath = '/book/search.php';
+const reportedSearchCount = /^当前位置\s*[:：]\s*搜索\s*[（(]\s*共有\s*(\d+)\s*本有关于.{0,160}的图书\s*[）)]$/u;
+const searchErrorTitle = /^(?:服务(?:器)?(?:出错|错误|异常)|站点(?:出错|错误|异常)|系统错误|页面不存在|系统维护(?:中)?|Service Unavailable|Internal Server Error)$/iu;
 const collapse = (value) => value.replace(/\s+/gu, ' ').trim();
+
+async function readHtml(response) {
+  try { return await readResponseText(response); }
+  catch (error) {
+    if (error instanceof EngineError) throw error;
+    throw new Error('九九藏书网的页面读取中断，请稍后重试。', { cause: error });
+  }
+}
 
 function siteUrl(value, base = origin) {
   if (!value) return null;
@@ -33,9 +45,34 @@ function authorIn($, root) {
   return heading ? collapse($(heading).text()).replace(/^作者\s*[:：]\s*/u, '') : '';
 }
 
-export function parseSearch(html, pageUrl = `${origin}/book/search.php`) {
+function classifySearch(html, finalUrl, requestedUrl) {
   const $ = load(html);
-  const list = $('ul.list_box');
+  const pageUrl = finalUrl || requestedUrl;
+  const target = URL.parse(pageUrl);
+  const title = collapse($('title').first().text());
+  if (searchErrorTitle.test(title)) return { type: 'site_error', valid: false, terminal: true, reason: 'site_error_title' };
+  const home = target && ['/', '/index.php'].includes(target.pathname);
+  if (home || (!finalUrl && title === '九九藏书网' && $('body').text().includes('最近更新'))) {
+    const form = $('form').toArray().some(node => {
+      const entry = $(node);
+      const action = URL.parse(entry.attr('action') ?? '', pageUrl);
+      return action && action.origin === target?.origin && action.pathname === searchPath
+        && (entry.attr('method') ?? 'get').toLowerCase() === 'get'
+        && ['s', 'type', 'q'].every(name => entry.find(`[name="${name}"]`).length > 0);
+    });
+    if (finalUrl && home && form && title === '九九藏书网') {
+      return { type: 'home', valid: false, terminal: true, reason: 'returned_to_home' };
+    }
+    if (home || form) return { type: 'unexpected_page', valid: false, terminal: true, reason: 'unexpected_search_page' };
+  }
+  if (!target || target.pathname !== searchPath) {
+    return { type: 'unexpected_page', valid: false, terminal: true, reason: 'unexpected_search_url' };
+  }
+  const resultHeading = $('#right').children().toArray().find(node => reportedSearchCount.test(collapse($(node).text())));
+  const reportedCount = resultHeading ? Number(reportedSearchCount.exec(collapse($(resultHeading).text()))[1]) : null;
+  if (reportedCount === null) return { type: 'unknown', valid: false, reason: 'search_structure_missing' };
+  if (reportedCount === 0) return { type: 'empty_results', valid: true, books: [] };
+  const list = $(resultHeading).next('ul.list_box');
   const books = new Map();
   for (const item of list.children('li').toArray()) {
     const card = $(item);
@@ -47,8 +84,13 @@ export function parseSearch(html, pageUrl = `${origin}/book/search.php`) {
     const cover = siteUrl(card.find('img').first().attr('src'), pageUrl);
     books.set(ref.key, { ...ref, title, author: authorIn($, card), cover: cover?.href });
   }
-  if (books.size || (list.length && !list.children('li').length)) return [...books.values()];
-  if (/没有(?:找到|搜索到|相关|符合)|未找到|无匹配|(?:共|找到)\s*0\s*(?:条|本|部|个)/u.test($('body').text())) return [];
+  if (books.size) return { type: 'search_results', valid: true, books: [...books.values()] };
+  return { type: 'unknown', valid: false, reason: 'search_structure_missing' };
+}
+
+export function parseSearch(html, pageUrl = `${origin}${searchPath}`) {
+  const result = classifySearch(html, pageUrl, pageUrl);
+  if (result.valid) return result.books;
   throw new Error('九九藏书网返回了异常搜索页面。');
 }
 
@@ -148,15 +190,28 @@ export function parseChapter(html, chapter) {
   return { content, images };
 }
 
-export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () => 18000 } = {}) {
+export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () => 18000, logger = console } = {}) {
   let nextRequest = 0;
-  let pauseUntil = 0;
-  let pauseError;
+  let paused = null;
 
   function pause(error, retryAfter) {
-    pauseUntil = Date.now() + Math.min(120000, Math.max(15000, (retryAfter ?? 30) * 1000));
-    pauseError = error;
+    const until = Date.now() + Math.min(120000, Math.max(15000, (retryAfter ?? 30) * 1000));
+    if (!paused || until >= paused.until) paused = { until, error };
     return error;
+  }
+
+  function checkPause(options) {
+    if (!paused) return;
+    if (Date.now() >= paused.until) {
+      paused = null;
+      return;
+    }
+    if (options?.requestId) {
+      logger.warn(`[engine=adapter] source=99csw request_id=${options.requestId} attempt=${options.attempt} stage=source_pause `
+        + `status=${paused.error.httpStatus ?? '-'} nav_seq=- page_type=${paused.error.reason === 'access_challenge' ? 'challenge' : 'http_error'} `
+        + 'validation=- validation_reason=- trigger=source_backoff budget_exhausted=false cached_error=true external_started=false');
+    }
+    throw paused.error;
   }
 
   function challenge(response) {
@@ -166,18 +221,24 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
     }), retryAfter);
   }
 
-  async function read(value, headers, extra) {
+  async function read(value, headers, extra, send = fetcher) {
     const url = siteUrl(value);
     if (!url) throw new Error('九九藏书网返回了不受支持的链接。');
-    if (Date.now() < pauseUntil) throw pauseError;
+    checkPause(extra);
     const start = Math.max(Date.now(), nextRequest);
     nextRequest = start + requestGap;
-    if (start > Date.now()) await delay(start - Date.now());
-    if (Date.now() < pauseUntil) throw pauseError;
+    if (start > Date.now()) {
+      try { await delay(start - Date.now(), undefined, { signal: extra?.signal }); }
+      catch (error) {
+        if (extra?.signal?.reason?.name !== 'TimeoutError') throw error;
+        throw new EngineError('等待九九藏书网搜索超时。', { reason: 'page_load_timeout', stage: 'source_queue' });
+      }
+    }
+    checkPause(extra);
 
     let response;
     try {
-      response = await fetcher(url.href, { ...extra, headers, redirect: 'error', signal: AbortSignal.timeout(timeout()) });
+      response = await send(url.href, { ...extra, headers, redirect: 'error', signal: extra?.signal ?? AbortSignal.timeout(timeout()) });
     } catch (error) {
       if (error?.code === 'ENGINE_ERROR') {
         if (error.reason === 'access_challenge') pause(error, error.retryAfter);
@@ -185,31 +246,30 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
       }
       throw new Error('暂时无法访问九九藏书网，请稍后重试。', { cause: error });
     }
-    const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
-    if (response.ok && (!extra?.binary || !cfMitigated)) return response;
+    if (hasChallengeHeader(response.headers)) {
+      await response.body?.cancel();
+      throw challenge(response);
+    }
+    if (response.ok) return response;
     const limited = response.status === 429 || response.status === 503;
-    if (!extra?.binary && !cfMitigated && (response.status === 403 || limited) && looksLikeChallengeHtml(await readResponseText(response))) {
+    if (!extra?.binary && (response.status === 403 || limited) && looksLikeChallengeHtml(await readResponseText(response))) {
       throw challenge(response);
     }
     if (!response.bodyUsed) await response.body?.cancel();
-    if (cfMitigated) throw challenge(response);
     if (limited) {
-      throw pause(new Error('九九藏书网暂时限制访问，请稍后重试。'), parseRetryAfterSeconds(response.headers.get('retry-after')));
+      throw pause(new EngineError('九九藏书网暂时限制访问，请稍后重试。', {
+        reason: 'http_error', httpStatus: response.status,
+      }), parseRetryAfterSeconds(response.headers.get('retry-after')));
     }
     throw new Error(`九九藏书网返回 HTTP ${response.status}。`);
   }
 
   async function readPage(url, parse, headers) {
     const response = await read(url, headers, { validate: html => Boolean(parse(html)) });
-    let html;
-    try { html = await readResponseText(response); }
-    catch (error) {
-      if (error instanceof EngineError) throw error;
-      throw new Error('九九藏书网的页面读取中断，请稍后重试。', { cause: error });
-    }
+    const html = await readHtml(response);
     try { return parse(html); }
     catch (error) {
-      if (response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge' || looksLikeChallengeHtml(html)) {
+      if (looksLikeChallengeHtml(html)) {
         throw challenge(response);
       }
       throw error;
@@ -219,9 +279,47 @@ export function create99csw({ requestGap = 500, fetcher = fetch, timeout = () =>
   return {
     id: '99csw', name: '九九藏书网', reference,
     async search(query) {
-      const url = new URL('/book/search.php', origin);
+      const url = new URL(searchPath, origin);
       url.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
-      return readPage(url.href, html => parseSearch(html, url.href), { referer: `${origin}/index.php` });
+      const budget = timeout();
+      const deadline = Date.now() + budget;
+      const signal = AbortSignal.timeout(budget);
+      const requestId = randomBytes(8).toString('hex');
+      const classifyPage = (html, finalUrl) => classifySearch(html, finalUrl, url.href);
+      const validate = html => Boolean(parseSearch(html, url.href));
+      let referer = `${origin}/index.php`;
+      let send = fetcher;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const response = await read(url.href, { referer }, { validate, classifyPage, requestId, attempt, signal, deadline }, send);
+        const meta = collectionPage(response);
+        const html = await readHtml(response);
+        const result = meta.assessment ?? classifyPage(html, meta.url);
+        if (result.valid) {
+          if (attempt === 2) {
+            logger.info?.(`[engine=adapter] source=99csw request_id=${requestId} attempt=2 stage=search_recovered `
+              + `nav_seq=${meta.navSeq ?? '-'} status=${response.status} page_type=${result.type} validation=true validation_reason=- `
+              + `trigger=same_origin_home_retry budget_exhausted=false cached_error=false external_started=${meta.externalStarted === true}`);
+          }
+          return result.books;
+        }
+        if (looksLikeChallengeHtml(html)) {
+          throw challenge(response);
+        }
+        if (result.type !== 'home') {
+          throw new EngineError('九九藏书网返回了异常搜索页面。', {
+            reason: 'search_page_invalid', httpStatus: response.status, stage: result.reason,
+          });
+        }
+        const home = URL.parse(meta.url);
+        if (attempt === 2 || home?.origin !== url.origin || response.headers.has('retry-after')
+            || signal.aborted || Math.max(Date.now(), nextRequest) >= deadline) {
+          throw new EngineError('九九藏书网将搜索请求转到了首页，未返回搜索结果。', {
+            reason: 'search_landed_on_home', httpStatus: response.status,
+          });
+        }
+        referer = home.href;
+        if (meta.repeat) send = (_url, options) => meta.repeat(options);
+      }
     },
     catalog: ref => readPage(ref.url, html => parseCatalog(html, ref)),
     chapter: chapter => readPage(chapter.url, html => parseChapter(html, chapter)),
