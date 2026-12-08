@@ -1,5 +1,10 @@
 # 拾页项目状态
 
+## v0.2.2 · 2026-12-08
+
+- 九九藏书网多页搜索兼容修复通过 PR #4 以 Merge Commit `ed315ef` 集成。最终 PR CI 的文件树与合并文件树一致，66 项通过、零失败、零跳过，包含真实 Chromium CDP 与 Docker 构建。[集成 PR](https://github.com/Aspeternity/pagegather/pull/4) · [集成 CI](https://github.com/Aspeternity/pagegather/actions/runs/48090831248)
+- 应用与锁文件版本更新为 `0.2.2`，变更记录见 [CHANGELOG](../CHANGELOG.md)。镜像 `ghcr.io/aspeternity/pagegather:v0.2.2` 与 `ghcr.io/aspeternity/pagegather:latest` 的 Digest 和发布验证记录见 [GitHub Release](https://github.com/Aspeternity/pagegather/releases/tag/v0.2.2)。
+
 ## 九九藏书网多页搜索兼容修复
 
 - 普通 Chrome 实机观察到「盗墓笔记」的搜索标题声明 18 本，第一页的 `#right` 内有 15 张书卡，标题和 `ul.list_box` 之间是 `div.page`。按这份 DOM 结构构造的用例在 `v0.2.1` 复现异常搜索页。
