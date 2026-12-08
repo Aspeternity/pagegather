@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
+import express from 'express';
 import { chromium } from 'playwright-core';
 import {
   EngineError,
@@ -28,6 +29,7 @@ import { maxImageSize } from '../src/assets.mjs';
 import { create99csw } from '../src/sources/99csw.mjs';
 import { createHetushu } from '../src/sources/hetushu.mjs';
 import { openLibrary } from '../src/library.mjs';
+import { createSourceSearch } from '../src/source-search.mjs';
 
 const paginated99cswSearch = await readFile(new URL('./fixtures/99csw-paginated-search.html', import.meta.url), 'utf8');
 
@@ -47,6 +49,24 @@ async function readJson(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+function fixtureSearchTransport(send, site) {
+  return async (value, options) => {
+    const url = new URL(value);
+    const fixtureUrl = site + url.pathname + url.search;
+    const asSiteUrl = value => {
+      const observed = new URL(value || fixtureUrl);
+      return observed.origin === site ? new URL(observed.pathname + observed.search, url).href : observed.href;
+    };
+    const response = await send(fixtureUrl, {
+      ...options, classifyPage: (html, finalUrl) => options.classifyPage(html, asSiteUrl(finalUrl)),
+    });
+    const meta = collectionPage(response);
+    if (meta.url) meta.url = asSiteUrl(meta.url);
+    if (response.url) Object.defineProperty(response, 'url', { value: asSiteUrl(response.url) });
+    return response;
+  };
 }
 
 test('engine choices, fallbacks and FlareSolverr options are validated and persist across library restarts', async t => {
@@ -731,11 +751,7 @@ test('native fetch and FlareSolverr use the same 99csw paginated results parser'
   t.after(() => engines.close());
   for (const id of ['native99csw', 'flare99csw']) {
     await t.test(id, async () => {
-      const send = engines.fetcher(id);
-      const source = create99csw({ requestGap: 0, fetcher: (value, options) => {
-        const url = new URL(value);
-        return send(site + url.pathname + url.search, options);
-      } });
+      const source = create99csw({ requestGap: 0, fetcher: fixtureSearchTransport(engines.fetcher(id), site) });
       const books = await source.search('盗墓笔记');
       assert.deepEqual(books.map(book => book.key), Array.from({ length: 15 }, (_, i) => `book/${101 + i}`));
     });
@@ -794,8 +810,13 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
   const redirect = (res, location, status = 307, headers = {}, body = '') =>
     res.writeHead(status, { location, ...headers }).end(body);
   const site = await serve(t, async (req, res) => {
-    const path = new URL(req.url, 'http://fixture.test').pathname;
+    const { pathname: path, searchParams } = new URL(req.url, 'http://fixture.test');
     if (path === '/book/search.php') {
+      if (searchParams.get('q') === '取消样本') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).write('<!doctype html><body>');
+        slowStarted?.();
+        return;
+      }
       html(res, paginated99cswSearch);
     } else if (path === '/mutated') {
       lastNavMode = req.headers['sec-fetch-mode'] ?? '';
@@ -978,11 +999,7 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
 
   const validate = text => text.includes('id="content"') && text.includes('正文');
   await t.test('real CDP delivers 99csw paginated HTML to the shared parser', async () => {
-    const send = engines.fetcher('cdp99csw');
-    const source = create99csw({ requestGap: 0, fetcher: (value, options) => {
-      const url = new URL(value);
-      return send(site + url.pathname + url.search, options);
-    } });
+    const source = create99csw({ requestGap: 0, fetcher: fixtureSearchTransport(engines.fetcher('cdp99csw'), site) });
     const books = await source.search('盗墓笔记');
     assert.deepEqual(books.map(book => book.key), Array.from({ length: 15 }, (_, i) => `book/${101 + i}`));
   });
@@ -1094,6 +1111,25 @@ test('CDP reads raw HTML and cookies through real Chromium and cleans up the rem
     controller.abort();
     await cancellation;
     assert.equal(await (await get('/valid', { validate })).text(), validPage);
+    assert.deepEqual(await listPages(), baselinePages);
+  });
+
+  await t.test('an HTTP search disconnect releases its real CDP slot for the next search', { timeout: 12_000 }, async t => {
+    const source = create99csw({ requestGap: 0, fetcher: fixtureSearchTransport(engines.fetcher('cdp99csw'), site) });
+    const app = express();
+    app.get('/api/search', createSourceSearch(new Map([[source.id, source]]), () => undefined));
+    const api = await serve(t, app);
+    const query = value => `${api}/api/search?${new URLSearchParams({ q: value, source: '99csw' })}`;
+    const controller = new AbortController();
+    const started = new Promise(resolve => { slowStarted = resolve; });
+    const pending = fetch(query('取消样本'), { signal: controller.signal });
+    const canceled = assert.rejects(pending, { name: 'AbortError' });
+    await started;
+    controller.abort();
+    await canceled;
+    const response = await fetch(query('盗墓笔记'), { signal: AbortSignal.timeout(4500) });
+    const [replacement] = await response.json();
+    assert.equal(replacement.pageResultCount, 15, replacement.error);
     assert.deepEqual(await listPages(), baselinePages);
   });
 

@@ -90,9 +90,9 @@ export function showSearch({ main, current }) {
       if (!page || page.error) throw new Error(page?.error ?? '没有收到这个书源的下一页。');
       group.books = appendBooks(group.books, page.books);
       group.totalCount = page.totalCount ?? group.totalCount;
-      group.usedCursors.add(cursor);
+      if (page.pageId) group.visitedPages.add(page.pageId);
       group.nextCursor = page.nextCursor;
-      group.hasMore = Boolean(page.hasMore && page.nextCursor && !group.usedCursors.has(page.nextCursor));
+      group.hasMore = Boolean(page.hasMore && page.nextCursor && !group.visitedPages.has(page.nextPageId));
     } catch (error) {
       if (controller === request && current()) group.pageError = error.message;
     } finally {
@@ -152,7 +152,9 @@ export function showSearch({ main, current }) {
     try {
       const data = await api(`/search?${new URLSearchParams({ q: search.query, source: search.source })}`, 'GET', undefined, request.signal);
       if (controller === request && current()) {
-        search.results = data.map(group => ({ ...group, books: appendBooks([], group.books), usedCursors: new Set() }));
+        search.results = data.map(group => ({
+          ...group, books: appendBooks([], group.books), visitedPages: new Set(group.pageId ? [group.pageId] : []),
+        }));
         render();
       }
     } catch (error) {

@@ -1,13 +1,28 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 
-const noPage = { books: [], totalCount: null, pageResultCount: 0, nextCursor: null, hasMore: false };
+const noPage = { books: [], totalCount: null, pageResultCount: 0, pageId: null, nextPageId: null, nextCursor: null, hasMore: false };
 const invalidCursor = '分页链接无效或已失效，请重新搜索。';
 
-// An adapter may expose searchPage(query, continuation) and return books, totalCount and nextPage.
-// Its continuation is JSON data interpreted only by that adapter. Legacy search(query) still returns an array.
+function orderedJson(value) {
+  if (Array.isArray(value)) return value.map(orderedJson);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, orderedJson(value[key])]));
+  }
+  return value;
+}
+
+// searchPage(query, continuation, { signal }) returns books, totalCount and nextPage.
+// Legacy search(query, { signal }) returns books. An adapter may extract a stable page identity from its JSON continuation.
 export function createSourceSearch(sources, findBook) {
   const key = randomBytes(32);
+  const identityKey = randomBytes(32);
   const scope = (source, query) => Buffer.from(JSON.stringify([source, query]));
+
+  function pageIdFor(adapter, query, continuation) {
+    const identity = adapter.searchPageIdentity?.(continuation) ?? continuation ?? null;
+    const payload = JSON.stringify([adapter.id, query, orderedJson(identity)]);
+    return createHmac('sha256', identityKey).update(payload).digest('base64url');
+  }
 
   function encode(nextPage, aad) {
     const iv = randomBytes(12);
@@ -42,19 +57,33 @@ export function createSourceSearch(sources, findBook) {
       catch { return res.status(400).json({ error: invalidCursor }); }
     }
 
-    const results = await Promise.all(selected.map(async adapter => {
-      const item = { id: adapter.id, name: adapter.name };
-      try {
-        const page = adapter.searchPage ? await adapter.searchPage(query, continuation) : { books: await adapter.search(query) };
-        const books = page.books.map(book => ({ ...book, bookId: findBook(adapter.id, book.key) }));
-        const totalCount = Number.isSafeInteger(page.totalCount) && page.totalCount >= 0 ? page.totalCount : null;
-        const hasMore = page.nextPage != null && JSON.stringify(page.nextPage) !== JSON.stringify(continuation);
-        const nextCursor = hasMore ? encode(page.nextPage, scope(adapter.id, query)) : null;
-        return { ...item, books, totalCount, pageResultCount: books.length, nextCursor, hasMore };
-      } catch (error) {
-        return { ...item, ...noPage, error: error.message };
-      }
-    }));
-    return res.json(results);
+    const client = new AbortController();
+    const { signal } = client;
+    const disconnect = () => { if (!res.writableFinished) client.abort(); };
+    res.once('close', disconnect);
+    try {
+      if (res.destroyed) return;
+      const results = await Promise.all(selected.map(async adapter => {
+        const item = { id: adapter.id, name: adapter.name };
+        try {
+          const page = adapter.searchPage
+            ? await adapter.searchPage(query, continuation, { signal })
+            : { books: await adapter.search(query, { signal }) };
+          signal.throwIfAborted();
+          const books = page.books.map(book => ({ ...book, bookId: findBook(adapter.id, book.key) }));
+          const totalCount = Number.isSafeInteger(page.totalCount) && page.totalCount >= 0 ? page.totalCount : null;
+          const pageId = adapter.searchPage ? pageIdFor(adapter, query, continuation) : null;
+          const next = page.nextPage != null ? pageIdFor(adapter, query, page.nextPage) : null;
+          const hasMore = next != null && next !== pageId;
+          const nextCursor = hasMore ? encode(page.nextPage, scope(adapter.id, query)) : null;
+          return { ...item, books, totalCount, pageResultCount: books.length, pageId, nextPageId: hasMore ? next : null, nextCursor, hasMore };
+        } catch (error) {
+          return { ...item, ...noPage, error: error.message };
+        }
+      }));
+      if (!signal.aborted && !res.destroyed) return res.json(results);
+    } finally {
+      res.removeListener('close', disconnect);
+    }
   };
 }

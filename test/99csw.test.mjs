@@ -63,11 +63,11 @@ test('99csw separates the reported total from the books on each search result pa
   const cases = [
     ['one book without pagination', searchPage, 1, 1],
     ['multiple books without pagination', unpaged.html(), 2, 2],
-    ['first page of paginated results', paginatedSearchPage, 18, 15],
-    ['last page of paginated results', secondPage.html(), 18, 3],
+    ['first page of paginated results', paginatedSearchPage, 18, 15, undefined, '盗墓笔记'],
+    ['last page of paginated results', secondPage.html(), 18, 3, 2, '盗墓笔记'],
     ['no matches', emptySearchPage, 0, 0],
   ];
-  for (const [name, html, totalCount, pageResultCount] of cases) {
+  for (const [name, html, totalCount, pageResultCount, page, query = '样本'] of cases) {
     await t.test(name, async () => {
       assert.equal(parseSearch(html).length, pageResultCount);
       const assessments = [];
@@ -75,7 +75,9 @@ test('99csw separates the reported total from the books on each search result pa
         assessments.push(classifyPage(html, url));
         return observedPage(html, url);
       } });
-      assert.equal((await source.search('样本')).length, pageResultCount);
+      const referer = `${searchUrl}?${new URLSearchParams({ q: query, type: '站内' })}`;
+      const next = page ? { url: `${referer}&page=${page}`, referer, number: page } : undefined;
+      assert.equal((await source.searchPage(query, next)).books.length, pageResultCount);
       assert.deepEqual(assessments.map(({ totalCount, pageResultCount }) => [totalCount, pageResultCount]), [[totalCount, pageResultCount]]);
     });
   }
@@ -102,6 +104,10 @@ test('99csw reads the next page from the results paginator and uses the previous
   const pageOne = await source.searchPage(query);
   assert.deepEqual([pageOne.totalCount, pageOne.pageResultCount], [18, 15]);
   assert.equal(pageOne.nextPage.url, next.href);
+  assert.equal(source.searchPageIdentity(), source.searchPageIdentity({ url: `${searchUrl}?q=${encodeURIComponent(query)}&type=all&page=1` }));
+  assert.equal(source.searchPageIdentity(pageOne.nextPage), source.searchPageIdentity({
+    url: `${searchUrl}?page=2&q=${encodeURIComponent(query)}&type=${encodeURIComponent('站内')}`, referer: next.href,
+  }));
   assert.equal(calls.length, 1);
   const pageTwo = await source.searchPage(query, pageOne.nextPage);
   assert.deepEqual([pageTwo.totalCount, pageTwo.pageResultCount], [18, 3]);
@@ -144,6 +150,42 @@ test('99csw ignores unsafe or unrelated pagination links and rejects a repeat of
   });
 });
 
+test('99csw validates final search parameters and page identity before accepting results or empty pages', async t => {
+  const query = '盗墓笔记';
+  const first = new URL(searchUrl);
+  first.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
+  const target = new URL(searchUrl);
+  target.search = new URLSearchParams({ type: 'all', q: query, page: '2' });
+  const continuation = { url: target.href, referer: first.href, number: 2 };
+  const last = load(paginatedSearchPage);
+  last('.page .total').text('2/2');
+  const empty = `<div id="right"><div>当前位置: 搜索 ( 共有 0 本有关于${query}的图书 )</div></div>`;
+  const withParameter = (key, value) => {
+    const url = new URL(target);
+    if (value === null) url.searchParams.delete(key);
+    else url.searchParams.set(key, value);
+    return url.href;
+  };
+  const cases = [
+    ['result for a different query', withParameter('q', '别的书'), last.html(), 'search_response_mismatch'],
+    ['result for a different search mode', withParameter('type', 'author'), last.html(), 'search_response_mismatch'],
+    ['unrelated final origin', target.href.replace('www.99csw.com','99csw.com'), last.html(), 'search_response_mismatch'],
+    ['result heading for a different query at the correct URL', target.href, last.html().replace('有关于盗墓笔记', '有关于别的书'), 'search_response_mismatch'],
+    ['wrong page despite a matching paginator', withParameter('page', '3'), last.html(), 'search_pagination_mismatch'],
+    ['redirect to the first page with zero results', first.href, empty, 'search_pagination_mismatch'],
+    ['missing page in the final URL with zero results', withParameter('page', null), empty, 'search_pagination_mismatch'],
+    ['wrong paginator on a zero-result response', target.href, empty.replace('</div></div>', '</div><div class="page">1/2</div></div>'), 'search_pagination_mismatch'],
+  ];
+  for (const [name, url, html, stage] of cases) {
+    await t.test(name, async () => {
+      const source = create99csw({ requestGap: 0, fetcher: async () => observedPage(html, url) });
+      await assert.rejects(source.searchPage(query, continuation), { reason: 'search_page_invalid', stage });
+    });
+  }
+  const emptyLast = create99csw({ requestGap: 0, fetcher: async () => observedPage(empty, target.href) });
+  assert.deepEqual(await emptyLast.searchPage(query, continuation), { books: [], totalCount: 0, pageResultCount: 0, nextPage: null });
+});
+
 test('99csw restores both paragraph layouts and rejects incomplete position data', () => {
   const shuffled = '<div id="content"><h2>开篇</h2><div>六</div><div>三</div><div>二</div><div>一</div><div>五</div><div>四</div><span id="note_box">笔记</span></div>';
   for (const positions of ['5X%2Y%1Z%0A%9B%10', '5X%2Y%1Z%0A%4B%3']) {
@@ -173,7 +215,7 @@ test('99csw imports a search result, chapter text and images into the library', 
         assert.equal(url.searchParams.get('q'), '样本 & 书');
         assert.equal(url.searchParams.get('type'), '站内');
         assert.equal(new Headers(options.headers).get('referer'), 'https://www.99csw.com/index.php');
-        return new Response(searchPage);
+        return new Response(searchPage.replace('有关于样本', '有关于样本 &amp; 书'));
       case '/book/123/index.htm': return new Response(catalogPage);
       case '/book/123/29.htm': return new Response(chapterPage);
       case '/book/123/17.htm': return new Response('<div id="content"><h2>续章</h2><p>续章内容。</p></div>');
@@ -225,7 +267,8 @@ test('99csw retries a confirmed same-origin homepage once under the original bud
   const source = create99csw({ requestGap: 0, fetcher: async (url, options) => {
     calls.push({ url, ...options });
     if (calls.length === 1) return observedPage(homePage, 'https://www.99csw.com/');
-    return observedPage('<title>九九藏书网</title><form action="/book/search.php"><input name="q"></form>' + searchPage, searchUrl);
+    return observedPage('<title>九九藏书网</title><form action="/book/search.php"><input name="q"></form>'
+      + searchPage.replace('有关于样本', '有关于样本 &amp; 书'), url);
   } });
   const results = await source.search('样本 & 书');
   assert.deepEqual(results.map(({ title, author }) => [title, author]), [['样本书', '样本作者']]);
@@ -258,7 +301,10 @@ test('99csw keeps empty results, HTTP failures, unexpected pages and restricted 
   ];
   for (const [name, html, url, init, reason, count] of cases) {
     let calls = 0;
-    const source = create99csw({ requestGap: 0, fetcher: async () => { calls++; return observedPage(html, url, init); } });
+    const source = create99csw({ requestGap: 0, fetcher: async requested => {
+      calls++;
+      return observedPage(html, url === searchUrl ? requested : url, init);
+    } });
     if (reason === null) assert.deepEqual(await source.search('样本'), [], name);
     else if (reason === 'HTTP 403') await assert.rejects(source.search('样本'), /HTTP 403/u, name);
     else await assert.rejects(source.search('样本'), { reason }, name);
@@ -276,9 +322,9 @@ test('99csw rejects unrelated documents served at the search URL', async t => {
   for (const [name, html] of cases) {
     await t.test(name, async () => {
       let calls = 0;
-      const source = create99csw({ requestGap: 0, fetcher: async () => {
+      const source = create99csw({ requestGap: 0, fetcher: async url => {
         calls++;
-        return observedPage(html, searchUrl);
+        return observedPage(html, url);
       } });
       await assert.rejects(source.search('样本'), { reason: 'search_page_invalid', stage: 'search_heading_missing' });
       assert.equal(calls, 1);
@@ -296,7 +342,7 @@ test('99csw distinguishes a missing results list from invalid book links', async
   ];
   for (const [name, html, stage] of cases) {
     await t.test(name, async () => {
-      const source = create99csw({ requestGap: 0, fetcher: async () => observedPage(html, searchUrl) });
+      const source = create99csw({ requestGap: 0, fetcher: async url => observedPage(html, url) });
       await assert.rejects(source.search('样本'), { reason: 'search_page_invalid', stage });
     });
   }
@@ -329,7 +375,7 @@ test('99csw logs cached errors and retains a newer deadline through late respons
   assert.doesNotMatch(logs.join('\n'), /不可出现在日志中的搜索词/u);
   t.mock.timers.tick(74_000);
   const recovered = source.search('恢复');
-  replies[2](observedPage(searchPage, searchUrl));
+  replies[2](observedPage(searchPage.replace('有关于样本', '有关于恢复'), `${searchUrl}?${new URLSearchParams({ q: '恢复' })}`));
   assert.equal((await recovered).length, 1);
 });
 
