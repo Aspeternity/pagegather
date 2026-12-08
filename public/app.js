@@ -1,84 +1,18 @@
 import { showReader } from './reader.js';
-import { api, author, bookLink, chapterLink, cover, empty, escape, icon, label, notice, pending, searchField, sourceNames, stateLabel, upload } from './ui.js';
+import { api, author, chapterLink, cover, empty, escape, icon, label, notice, pending, searchField, sourceNames, stateLabel } from './ui.js';
 import { showEditor } from './editor.js';
 import { showLibrary } from './shelf.js';
 import { showExports } from './exports.js';
 import { showEngines } from './engines.js';
+import { markSaved, showSearch } from './source-search.js';
 
 const main = document.querySelector('#main');
-const search = { query:'', source:'', results:null };
 let epoch = 0;
 let refreshTimer;
 let stopReading;
-let searchRequest = 0;
+let stopSearch;
 
 main.addEventListener('error', (event) => { if (event.target.matches?.('.cover img')) event.target.remove(); }, true);
-
-function markSaved(book) {
-  for (const source of search.results ?? []) {
-    const hit = source.books.find((item) => item.key === book.source_key && source.id === book.source);
-    if (hit) hit.bookId = book.id;
-  }
-}
-
-function showSearch({current}) {
-  main.innerHTML = `<header class="page-head"><h1>搜书</h1></header>
-    <form id="search-form" class="panel search-panel"><label class="section-label" for="query">按书名或作者搜索</label>
-    <div class="input-row">${searchField('query','输入书名或作者',search.query)}
-    <select name="source" aria-label="数据源"><option value="">全部书源</option>${[...sourceNames].map(([id,name]) => `<option value="${escape(id)}"${id === search.source ? ' selected' : ''}>${escape(name)}</option>`).join('')}</select>
-    <button class="primary" type="submit">搜索${icon('arrow')}</button></div></form>
-    <section id="results" class="results" aria-label="搜索结果" aria-live="polite"></section>`;
-  const query = main.querySelector('#query');
-  query.required = true;
-  query.maxLength = 100;
-  const results = main.querySelector('#results');
-  function render() {
-    if (!search.results) {
-      results.innerHTML = empty('compass','搜索书源','找到想读的书后，可以直接加入书架。'); return;
-    }
-    const books = search.results.flatMap((source) => source.books.map((book) => ({...book, sourceName:source.name})));
-    const errors = search.results.filter((source) => source.error);
-    results.innerHTML = `${errors.map((source) => notice(`${source.name}：${source.error}`, 'warning')).join('')}
-      <div class="section-head"><h2>搜索结果 <span class="count">${books.length}</span></h2></div>
-      ${books.length ? `<div class="shelf-grid">${books.map((book, index) => `<article class="result-card"><span class="bookplate tone-${index%4}">${cover(book,true)}</span>
-        <div class="card-copy"><span class="source-label">${escape(book.sourceName)}</span><h3>${escape(book.title)}</h3><p class="byline">${author(book)}</p>
-        ${book.bookId ? `<a class="text-action" href="#book/${book.bookId}">查看藏书${icon('arrow')}</a>` : `<button type="button" class="text-action" data-result="${index}">${icon('plus')}加入书架</button>`}</div></article>`).join('')}</div>`
-      : empty('search', errors.length ? '暂时没有可显示的结果' : '没有搜到匹配的书', errors.length ? '请稍后再试。' : '试试更短的书名，或输入作者姓名。')}`;
-    results.querySelectorAll('[data-result]').forEach((button) => button.onclick = async () => {
-      const book = books[Number(button.dataset.result)];
-      button.disabled = true; button.textContent = '正在加入…';
-      try {
-        const saved = await api('/books', 'POST', {url:book.url});
-        markSaved(saved);
-        if (current() && button.isConnected) location.hash = bookLink(saved);
-      } catch (error) {
-        if (button.isConnected) {
-          button.closest('article').querySelector('.warning')?.remove();
-          button.parentElement.insertAdjacentHTML('beforeend', notice(error.message,'warning'));
-          button.disabled = false; button.textContent = '重新加入';
-        }
-      }
-    });
-  }
-  render();
-  main.querySelector('#search-form').onsubmit = async (event) => {
-    event.preventDefault();
-    const values = new FormData(event.target);
-    search.query = values.get('q').trim();
-    search.source = values.get('source');
-    if (!search.query) return;
-    const request = ++searchRequest;
-    search.results = null;
-    const button = event.target.querySelector('button');
-    button.disabled = true;
-    results.innerHTML = notice('正在搜索…');
-    try {
-      const data = await api(`/search?${new URLSearchParams({q:search.query, source:search.source})}`);
-      if (request === searchRequest && current()) { search.results = data; render(); }
-    } catch (error) { if (current()) results.innerHTML = notice(error.message,'warning'); }
-    finally { button.disabled = false; }
-  };
-}
 
 async function showBook({current, later}, id) {
   let book = await api(`/books/${id}`);
@@ -142,6 +76,8 @@ document.querySelector('.skip').onclick = (event) => { event.preventDefault(); m
 
 function handleError(error) { main.innerHTML = notice(error.message,'warning'); }
 async function route() {
+  stopSearch?.();
+  stopSearch = undefined;
   const savingPosition = stopReading?.();
   stopReading = undefined;
   clearTimeout(refreshTimer);
@@ -166,7 +102,7 @@ async function route() {
   main.innerHTML = notice('正在加载…');
   scrollTo(0,0);
   try {
-    if (view === 'search') showSearch(opts);
+    if (view === 'search') stopSearch = showSearch(opts);
     else if (view === 'engines') await showEngines(opts);
     else if (view === 'exports') await showExports(opts,id);
     else if (view === 'book' && /^\d+$/u.test(id)) await showBook(opts,id);

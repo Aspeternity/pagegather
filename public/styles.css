@@ -127,6 +127,11 @@ label input, label select { width: 100%; }
 .light-button { color: #512637; background: #f8efe2; border-color: transparent; margin-top: 21px; min-height: 39px; }
 .light-button:hover { background: white; border-color: transparent; }
 .collection,.results,.catalog { margin-top: clamp(26px, 3vw, 45px); }
+.search-source + .search-source { margin-top: 28px; }
+.search-source-head { margin-bottom: 12px; }
+.search-source-head h3 { font-size: 1rem; }
+.search-page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.search-page-actions [data-page-error]:empty { display: none; }
 .collection-tools { gap: 8px; }
 .collection-tools input,.collection-tools select,.catalog input { height: 37px; font-size: .83rem; }
 .collection-tools .field-icon { width: clamp(148px, 16vw, 224px); }

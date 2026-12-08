@@ -52,7 +52,7 @@ test('99csw normalizes book URLs, parses titles and authors, and preserves catal
 
 test('99csw separates the reported total from the books on each search result page', async t => {
   const secondPage = load(paginatedSearchPage);
-  secondPage('.page span').last().text('2/2');
+  secondPage('.page .total').text('2/2');
   secondPage('.list_box li').slice(0, 12).remove();
   secondPage('.list_box h2 a').each((index, link) => {
     secondPage(link).attr('href', `/book/${116 + index}/index.htm`);
@@ -79,6 +79,69 @@ test('99csw separates the reported total from the books on each search result pa
       assert.deepEqual(assessments.map(({ totalCount, pageResultCount }) => [totalCount, pageResultCount]), [[totalCount, pageResultCount]]);
     });
   }
+});
+
+test('99csw reads the next page from the results paginator and uses the previous page as referrer', async () => {
+  const query = '盗墓笔记';
+  const start = new URL(searchUrl);
+  start.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
+  const first = load(paginatedSearchPage);
+  const next = new URL('search.php?type=all&q=%E7%9B%97%E5%A2%93%E7%AC%94%E8%AE%B0&page=2', start);
+  assert.equal(new URL(first('.page a.next').attr('href'), start).href, next.href);
+  const last = load(first.html());
+  last('.page .total').text('2/2');
+  last('.page a').attr('href', start.href).text('上一页');
+  last('.list_box li').slice(3).remove();
+  last('.list_box h2 a').each((i, node) => { last(node).attr('href', `/book/${116 + i}/index.htm`); });
+
+  const calls = [];
+  const source = create99csw({ requestGap: 0, fetcher: async (url, options) => {
+    calls.push({ url, referer: options.headers.referer });
+    return observedPage(url === start.href ? first.html() : last.html(), url);
+  } });
+  const pageOne = await source.searchPage(query);
+  assert.deepEqual([pageOne.totalCount, pageOne.pageResultCount], [18, 15]);
+  assert.equal(pageOne.nextPage.url, next.href);
+  assert.equal(calls.length, 1);
+  const pageTwo = await source.searchPage(query, pageOne.nextPage);
+  assert.deepEqual([pageTwo.totalCount, pageTwo.pageResultCount], [18, 3]);
+  assert.deepEqual(pageTwo.books.map(({ key }) => key), ['book/116', 'book/117', 'book/118']);
+  assert.equal(pageTwo.nextPage, null);
+  assert.deepEqual(calls, [
+    { url: start.href, referer: 'https://www.99csw.com/index.php' },
+    { url: next.href, referer: start.href },
+  ]);
+});
+
+test('99csw ignores unsafe or unrelated pagination links and rejects a repeat of the first page', async t => {
+  const query = '盗墓笔记';
+  const start = new URL(searchUrl);
+  start.search = new URLSearchParams({ s: '13139900387823019677', type: '站内', q: query });
+  const next = new URL(start);
+  next.searchParams.set('page', '2');
+  const cases = [
+    ['other origin', new URL(next.pathname + next.search, 'https://99csw.com').href],
+    ['other path', '/book/123/index.htm'],
+    ['different search query', '?q=another&page=2'],
+    ['duplicate search query', next.href + `&q=${encodeURIComponent(query)}`],
+    ['missing search query', '?type=all&page=2'],
+    ['different search type', `?type=author&q=${encodeURIComponent(query)}&page=2`],
+    ['same page in a different query order', `?q=${encodeURIComponent(query)}&type=${encodeURIComponent('站内')}&s=13139900387823019677`],
+    ['javascript link', 'javascript:location.reload()'],
+  ];
+  for (const [name, href] of cases) {
+    await t.test(name, async () => {
+      const fixture = load(paginatedSearchPage);
+      fixture('.page a').attr('href', href);
+      fixture('#right').append(`<aside><div class="page"><a href="${next.href.replaceAll('&', '&amp;')}">下一页</a></div></aside>`);
+      const source = create99csw({ requestGap: 0, fetcher: async url => observedPage(fixture.html(), url) });
+      assert.equal((await source.searchPage(query)).nextPage, null);
+    });
+  }
+  const source = create99csw({ requestGap: 0, fetcher: async url => observedPage(paginatedSearchPage, url) });
+  await assert.rejects(source.searchPage(query, { url: next.href, referer: start.href, number: 2 }), {
+    reason: 'search_page_invalid', stage: 'search_pagination_mismatch',
+  });
 });
 
 test('99csw restores both paragraph layouts and rejects incomplete position data', () => {

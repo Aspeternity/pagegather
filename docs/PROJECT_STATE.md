@@ -1,5 +1,12 @@
 # 拾页项目状态
 
+## 完整搜索分页 · 待审查
+
+- 分页书源实现 `searchPage(query, continuation)`，返回 `books`、`totalCount` 和可选的 `nextPage`。既有 `search(query)` 书源继续返回一页；未知的站点总数显示为已加载数量。
+- `/api/search` 为每个书源返回 `totalCount`、`pageResultCount`、`nextCursor`、`hasMore`。翻页需要原关键词、书源和游标。游标经过认证加密，绑定到书源和关键词，重启服务后重新搜索即可获取新游标。
+- 2026-12-09 通过真实 CloakBrowser 核对「盗墓笔记」。首搜的 `type=站内`，站点结果区实际生成 `search.php?type=all&q=…&page=2`。沿该链接采集第一页 15 本、第二页 3 本，去重合计 18 本，末页无下一页。适配器校验链接的同源、搜索路径与关键词，并拒绝回退到上一页的响应。
+- 前端按书源显示加载数量及站点总数，独立请求下一页并按书籍 ID 去重追加。翻页失败保留已有结果和游标，切换关键词或书源时取消旧请求并重置结果。前后端回归覆盖游标串用、独立翻页、重试、重复书目和迟到响应，Draft PR 的 CI 留存首页和末页截图。
+
 ## v0.2.2 · 2026-12-08
 
 - 九九藏书网多页搜索兼容修复通过 PR #4 以 Merge Commit `ed315ef` 集成。最终 PR CI 的文件树与合并文件树一致，66 项通过、零失败、零跳过，包含真实 Chromium CDP 与 Docker 构建。[集成 PR](https://github.com/Aspeternity/pagegather/pull/4) · [集成 CI](https://github.com/Aspeternity/pagegather/actions/runs/48090831248)

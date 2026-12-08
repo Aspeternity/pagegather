@@ -24,7 +24,16 @@ jobs:
           export TEST_CHROMIUM="$(node -p "require('playwright-core').chromium.executablePath()")"
           test -x "$TEST_CHROMIUM"
           "$TEST_CHROMIUM" --version
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export TEST_SEARCH_SCREENSHOTS="$RUNNER_TEMP/search-screenshots"
+          fi
           npm test
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: search-pagination-screenshots
+          path: ${{ runner.temp }}/search-screenshots/*.png
+          if-no-files-found: error
       - run: docker build -t pagegather:ci .
         if: github.ref_type != 'tag'
   publish:
